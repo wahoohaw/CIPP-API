@@ -8,6 +8,7 @@ function New-CIPPCAPolicy {
         $ReplacePattern = 'none',
         $DisableSD = $false,
         $CreateGroups = $false,
+        $NamedLocationsCreateOnly = $false,
         $APIName = 'Create CA Policy',
         $Headers,
         $PreloadedCAPolicies = $null,
@@ -20,85 +21,6 @@ function New-CIPPCAPolicy {
         $PreloadedVacationGroups = $null
     )
 
-    # Helper function to replace group display names with GUIDs
-    function Convert-GroupNameToId {
-        param($TenantFilter, $groupNames, $CreateGroups, $GroupTemplates)
-
-        $GroupIds = [System.Collections.Generic.List[string]]::new()
-        $groupNames | ForEach-Object {
-            if (Test-IsGuid -String $_) {
-                Write-LogMessage -Headers $Headers -API $APIName -message "Already GUID, no need to replace: $_" -Sev 'Debug'
-                $GroupIds.Add($_) # it's a GUID, so we keep it
-            } else {
-                $matchedGroups = @($groups | Where-Object -Property displayName -EQ $_)
-                $groupId = $matchedGroups.id # it's a display name, so we get the group ID
-                if ($groupId) {
-                    if ($matchedGroups.Count -gt 1) {
-                        Write-Warning "Multiple groups found with display name '$_'. Using the first match: $($matchedGroups[0].id). IDs found: $($groupId -join ', ')"
-                        $null = Write-LogMessage -Headers $Headers -API $APIName -message "Multiple groups found with display name '$_'. Using first match: $($matchedGroups[0].id)" -Sev 'Warning'
-                        $groupId = @($matchedGroups[0].id)
-                    }
-                    foreach ($gid in $groupId) {
-                        Write-Warning "Replaced group name $_ with ID $gid"
-                        $null = Write-LogMessage -Headers $Headers -API $APIName -message "Replaced group name $_ with ID $gid" -Sev 'Debug'
-                        $GroupIds.Add($gid) # add the ID to the list
-                    }
-                } elseif ($CreateGroups) {
-                    Write-Warning "Creating group $_ as it does not exist in the tenant"
-                    if ($GroupTemplates.displayName -eq $_) {
-                        Write-Information "Creating group from template for $_"
-                        $GroupTemplate = $GroupTemplates | Where-Object -Property displayName -EQ $_
-                        $NewGroup = New-CIPPGroup -GroupObject $GroupTemplate -TenantFilter $TenantFilter -APIName $APIName
-                        $GroupIds.Add($NewGroup.GroupId)
-                    } else {
-                        Write-Information "No template found, creating security group for $_"
-                        $username = $_ -replace '[^a-zA-Z0-9]', ''
-                        if ($username.Length -gt 64) {
-                            $username = $username.Substring(0, 64)
-                        }
-                        $GroupObject = @{
-                            groupType       = 'generic'
-                            displayName     = $_
-                            username        = $username
-                            securityEnabled = $true
-                        }
-                        $NewGroup = New-CIPPGroup -GroupObject $GroupObject -TenantFilter $TenantFilter -APIName $APIName
-                        $GroupIds.Add($NewGroup.GroupId)
-                    }
-                } else {
-                    Write-Warning "Group $_ not found in the tenant and CreateGroups is disabled"
-                    throw "Group '$_' not found in tenant $TenantFilter. Enable 'Create groups if they do not exist' or create the group manually before deploying this policy."
-                }
-            }
-        }
-        return $GroupIds
-    }
-
-    function Convert-UserNameToId {
-        param($userNames)
-
-        $UserIds = [System.Collections.Generic.List[string]]::new()
-        $userNames | ForEach-Object {
-            if (Test-IsGuid -String $_) {
-                Write-LogMessage -Headers $Headers -API $APIName -message "Already GUID, no need to replace: $_" -Sev 'Debug'
-                $UserIds.Add($_) # it's a GUID, so we keep it
-            } else {
-                $userId = ($users | Where-Object -Property displayName -EQ $_).id # it's a display name, so we get the user ID
-                if ($userId) {
-                    foreach ($uid in $userId) {
-                        Write-Warning "Replaced user name $_ with ID $uid"
-                        $null = Write-LogMessage -Headers $Headers -API $APIName -message "Replaced user name $_ with ID $uid" -Sev 'Debug'
-                        $UserIds.Add($uid) # add the ID to the list
-                    }
-                } else {
-                    Write-Warning "User $_ not found in the tenant"
-                    $null = Write-LogMessage -Headers $Headers -API $APIName -message "CA policy user value '$_' did not match any user in the tenant and was dropped from the policy" -Sev 'Warning'
-                }
-            }
-        }
-        return $UserIds
-    }
-
     # Custom variables must be resolved before the dependency lookups below. The only other
     # substitution point is the Graph request layer (New-GraphPOSTRequest), which runs after the
     # named-location / auth-strength / auth-context name matching - leaving those comparing raw
@@ -110,6 +32,10 @@ function New-CIPPCAPolicy {
     $displayName = ($RawJSON | ConvertFrom-Json).displayName
 
     $JSONobj = $RawJSON | ConvertFrom-Json | Select-Object * -ExcludeProperty ID, GUID, *time*
+    $UnresolvedTokens = Get-CIPPCAUnresolvedVariable -Policy $JSONobj
+    if ($UnresolvedTokens) {
+        throw [System.ArgumentException]::new("Policy '$displayName' uses $($UnresolvedTokens -join ', '), which is not defined for $TenantFilter. Add it under Custom Variables, globally or for this tenant.")
+    }
     # Canonicalize to full desired-state shape: an overwrite is a PATCH, and PATCH merges, so every
     # managed key the template omits (stripped by older editors at save time) is added back as its
     # cleared form - [] for assignments, null for condition blocks - or the tenant's deviations
@@ -258,26 +184,38 @@ function New-CIPPCAPolicy {
         # passed through untouched - filtering them out empties the array and Graph rejects the policy with a 1011.
         if ($JSONobj.conditions.applications.excludeApplications -and $JSONobj.conditions.applications.excludeApplications -notcontains 'All') {
             $ValidExclusions = [system.collections.generic.list[string]]::new()
+            $DroppedExclusions = [system.collections.generic.list[string]]::new()
             foreach ($appId in $JSONobj.conditions.applications.excludeApplications) {
                 if ([string]::IsNullOrWhiteSpace($appId)) { continue }
                 if (-not (Test-IsGuid -String $appId) -or $AllServicePrincipals.appId -contains $appId) {
                     $ValidExclusions.Add($appId)
+                } else {
+                    $DroppedExclusions.Add($appId)
                 }
+            }
+            if ($DroppedExclusions.Count -gt 0) {
+                Write-LogMessage -Tenant $TenantFilter -Headers $Headers -API $APIName -message "Conditional Access policy '$displayName' excludes apps that are not in this tenant ($($DroppedExclusions -join ', ')). They were left out of the exclusions, so the policy will apply to them if they are added to the tenant later." -Sev 'Warning'
             }
             $JSONobj.conditions.applications.excludeApplications = $ValidExclusions
         }
         if ($JSONobj.conditions.applications.includeApplications -and $JSONobj.conditions.applications.includeApplications -notcontains 'All') {
             $OriginalInclusions = @($JSONobj.conditions.applications.includeApplications)
             $ValidInclusions = [system.collections.generic.list[string]]::new()
+            $DroppedInclusions = [system.collections.generic.list[string]]::new()
             foreach ($appId in $OriginalInclusions) {
                 if ([string]::IsNullOrWhiteSpace($appId)) { continue }
                 if (-not (Test-IsGuid -String $appId) -or $AllServicePrincipals.appId -contains $appId) {
                     $ValidInclusions.Add($appId)
+                } else {
+                    $DroppedInclusions.Add($appId)
                 }
             }
             # An empty includeApplications is always rejected by Graph, so never let the filter clear it out entirely.
             if ($ValidInclusions.Count -eq 0) {
                 throw "None of the applications included by '$displayName' ($($OriginalInclusions -join ', ')) have a service principal in tenant $TenantFilter. Consent the applications in the tenant or remove them from the policy."
+            }
+            if ($DroppedInclusions.Count -gt 0) {
+                Write-LogMessage -Tenant $TenantFilter -Headers $Headers -API $APIName -message "Conditional Access policy '$displayName' targets apps that are not in this tenant ($($DroppedInclusions -join ', ')). They were left out of the policy." -Sev 'Warning'
             }
             $JSONobj.conditions.applications.includeApplications = $ValidInclusions
         }
@@ -385,6 +323,7 @@ function New-CIPPCAPolicy {
         if (!$locations) { continue }
         foreach ($location in $locations) {
             if (!$location.displayName) { continue }
+            Format-CIPPNamedLocationRange -Location $location
             # Use cached named locations instead of fetching each time
             $locationExistsInCache = $Location.displayName -in $AllNamedLocations.displayName
             if ($locationExistsInCache) {
@@ -394,7 +333,7 @@ function New-CIPPCAPolicy {
                     Write-LogMessage -Tenant $TenantFilter -Headers $Headers -API $APIName -message "Multiple named locations found with display name '$($Location.displayName)'. Using first match: $($ExistingLocation[0].id)" -Sev 'Warning'
                 }
                 $ExistingLocation = $ExistingLocation[0]
-                if ($Overwrite) {
+                if ($Overwrite -and -not $NamedLocationsCreateOnly) {
                     $LocationUpdate = $location | Select-Object * -ExcludeProperty id
                     Remove-ODataProperties -Object $LocationUpdate
                     $Body = ConvertTo-Json -InputObject $LocationUpdate -Depth 10
@@ -404,7 +343,11 @@ function New-CIPPCAPolicy {
                     } catch {
                         $ErrorMessage = Get-CippException -Exception $_
                         Write-Information "Error updating named location: $($ErrorMessage | ConvertTo-Json -Depth 10 -Compress)"
-                        Write-LogMessage -Tenant $TenantFilter -Headers $Headers -API $APIName -message "Named Location '$($location.displayName)' (id: $($ExistingLocation.id)) could not be updated — it may have been deleted. Will attempt to create it. Error: $($ErrorMessage.NormalizedError)" -Sev 'Warning' -LogData $ErrorMessage
+                        # Only a location that is gone may be recreated: any other failure would leave two with the same name.
+                        if ("$($_.Exception.Data['RawErrorBody']) $($_.Exception.Message)" -notmatch 'NotFound|does not exist') {
+                            throw "Failed to update named location '$($location.displayName)': $($ErrorMessage.NormalizedError)"
+                        }
+                        Write-LogMessage -Tenant $TenantFilter -Headers $Headers -API $APIName -message "Named Location '$($location.displayName)' (id: $($ExistingLocation.id)) no longer exists in the tenant. Creating it again. Error: $($ErrorMessage.NormalizedError)" -Sev 'Warning' -LogData $ErrorMessage
                         $locationExistsInCache = $false
                     }
                 } else {
@@ -487,10 +430,21 @@ function New-CIPPCAPolicy {
             }
         }
     }
+
+    # A name not defined in LocationInfo refers to a location the tenant already has.
+    Resolve-CIPPCAPolicyNames -Policy $JSONobj -TenantFilter $TenantFilter -NamedLocations ($AllNamedLocations ?? $PreloadedLocations) -PolicyName $displayName -LocationNotFoundHint "Add it to the template's named locations or create it in the tenant first." -LocationsOnly -Headers $Headers -APIName $APIName
+
+    $ResolveNames = $false
     switch ($ReplacePattern) {
-        'none' {
+        { $_ -in 'none', 'leave' } {
+            # The deploy drawer sends 'leave'; treat it like 'none'.
             Write-Information 'Replacement pattern for inclusions and exclusions is none'
-            break
+            $NamedUsers = @(@($JSONobj.conditions.users.includeUsers) + @($JSONobj.conditions.users.excludeUsers)).Where({ $_ -and $_ -notin 'All', 'None', 'GuestsOrExternalUsers' -and -not (Test-IsGuid -String $_) })
+            $NamedGroups = @(@($JSONobj.conditions.users.includeGroups) + @($JSONobj.conditions.users.excludeGroups)).Where({ -not [string]::IsNullOrWhiteSpace($_) -and -not (Test-IsGuid -String $_) })
+            if ($NamedUsers.Count -eq 0 -and $NamedGroups.Count -eq 0) { break }
+            # Names (typically from a variable) still resolve, but nothing is created and nothing unmatched is dropped.
+            $ResolveNames = $true
+            $CreateGroups = $false
         }
         'AllUsers' {
             Write-Information 'Replacement pattern for inclusions and exclusions is All users. This policy will now apply to everyone.'
@@ -499,7 +453,7 @@ function New-CIPPCAPolicy {
             if ($JSONobj.conditions.users.includeGroups) { $JSONobj.conditions.users.includeGroups = @() }
             if ($JSONobj.conditions.users.excludeGroups) { $JSONobj.conditions.users.excludeGroups = @() }
         }
-        'displayName' {
+        { $_ -eq 'displayName' -or $ResolveNames } {
             $TemplatesTable = Get-CIPPTable -tablename 'templates'
             $GroupTemplates = Get-CIPPAzDataTableEntity @TemplatesTable -filter "PartitionKey eq 'GroupTemplate'" | ForEach-Object {
                 if ($_.JSON -and (Test-Json -Json $_.JSON -ErrorAction SilentlyContinue)) {
@@ -536,14 +490,14 @@ function New-CIPPCAPolicy {
                 # phantom entry and logs a "did not match any user" warning for something nobody asked for.
                 foreach ($userType in 'includeUsers', 'excludeUsers') {
                     if (@($JSONobj.conditions.users.$userType).Count -gt 0 -and $JSONobj.conditions.users.$userType -notin 'All', 'None', 'GuestsOrExternalUsers') {
-                        $JSONobj.conditions.users.$userType = @(Convert-UserNameToId -userNames $JSONobj.conditions.users.$userType)
+                        $JSONobj.conditions.users.$userType = @(Convert-CIPPCAUserNameToId -UserNames $JSONobj.conditions.users.$userType -Users $users -Strict $ResolveNames -TenantFilter $TenantFilter -Headers $Headers -APIName $APIName)
                     }
                 }
 
                 # Check the included and excluded groups
                 foreach ($groupType in 'includeGroups', 'excludeGroups') {
                     if (@($JSONobj.conditions.users.$groupType).Count -gt 0) {
-                        $JSONobj.conditions.users.$groupType = @(Convert-GroupNameToId -groupNames $JSONobj.conditions.users.$groupType -CreateGroups $CreateGroups -TenantFilter $TenantFilter -GroupTemplates $GroupTemplates)
+                        $JSONobj.conditions.users.$groupType = @(Convert-CIPPCAGroupNameToId -GroupNames $JSONobj.conditions.users.$groupType -Groups $groups -CreateGroups $CreateGroups -TenantFilter $TenantFilter -GroupTemplates $GroupTemplates -Headers $Headers -APIName $APIName)
                     }
                 }
             } catch {
@@ -552,6 +506,37 @@ function New-CIPPCAPolicy {
                 Write-LogMessage -API 'Standards' -tenant $TenantFilter -message "Failed to replace displayNames for conditional access rule $($JSONobj.displayName). Error: $($ErrorMessage.NormalizedError)" -sev 'Error' -LogData $ErrorMessage
                 throw "Failed to replace displayNames for conditional access rule $($JSONobj.displayName): $($ErrorMessage.NormalizedError)"
             }
+        }
+    }
+    $GsaControl = $JSONobj.sessionControls.globalSecureAccessFilteringProfile
+    if ($GsaControl) {
+        # Graph mirrors the profile into networkAccessSecurity; sending a stale copy back would contradict it
+        $JSONobj.sessionControls.PSObject.Properties.Remove('networkAccessSecurity')
+        $ProfileName = if (-not $GsaControl.profileId.value -and -not (Test-IsGuid -String ([string]$GsaControl.profileId))) { [string]$GsaControl.profileId }
+        if ($GsaControl.profileId.value -or $ProfileName) {
+            $ProfileLabel = $GsaControl.profileId.label ?? $GsaControl.profileId.value ?? $ProfileName
+            if (-not (Get-CIPPTenantCapabilities -TenantFilter $TenantFilter).Entra_Premium_Internet_Access) {
+                throw [System.ArgumentException]::new("Policy '$displayName' applies the web content filtering profile '$ProfileLabel', which needs a Microsoft Entra Internet Access licence (included in Microsoft Entra Suite) in $TenantFilter")
+            }
+        }
+        if ($ProfileName) {
+            $NamedProfiles = @(New-GraphGETRequest -uri 'https://graph.microsoft.com/beta/networkAccess/filteringProfiles' -tenantid $TenantFilter -asApp $true).Where({ $_.name -eq $ProfileName })
+            if ($NamedProfiles.Count -eq 0) { throw [System.Management.Automation.ItemNotFoundException]::new("Security profile '$ProfileName' used by policy '$displayName' was not found in $TenantFilter. Create it there, or link a security profile template in the CA template.") }
+            if ($NamedProfiles.Count -gt 1) { throw [System.ArgumentException]::new("$($NamedProfiles.Count) security profiles are named '$ProfileName' in $TenantFilter, so CIPP cannot tell which one policy '$displayName' should use") }
+            $GsaControl.profileId = $NamedProfiles[0].id
+        } elseif ($GsaControl.profileId.value) {
+            $TemplatesTable = Get-CIPPTable -tablename 'templates'
+            $ProfileRow = Get-CIPPAzDataTableEntity @TemplatesTable -Filter "PartitionKey eq 'GSASecurityProfileTemplate' and RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value ([string]$GsaControl.profileId.value) -Type String)'"
+            if (-not $ProfileRow) { throw [System.Management.Automation.ItemNotFoundException]::new("Policy '$displayName' links the security profile template '$ProfileLabel', which no longer exists") }
+            $PolicyTemplates = @{}
+            foreach ($PolicyRow in @(Get-CIPPAzDataTableEntity @TemplatesTable -Filter "PartitionKey eq 'GSAFilteringPolicyTemplate'")) { $PolicyTemplates[$PolicyRow.RowKey] = $PolicyRow.JSON | ConvertFrom-Json -Depth 20 }
+            $Sync = Sync-CIPPGSAFilteringProfile -ProfileTemplate ($ProfileRow.JSON | ConvertFrom-Json -Depth 20) -PolicyTemplates $PolicyTemplates -TenantFilter $TenantFilter
+            foreach ($Item in $Sync.Results) { Write-LogMessage -Headers $Headers -API $APIName -tenant $TenantFilter -message $Item.resultText -Sev ($Item.state -eq 'error' ? 'Error' : 'Info') }
+            $SyncErrors = @($Sync.Results).Where({ $_.state -eq 'error' })
+            if ($SyncErrors.Count -or -not $Sync.ProfileId) {
+                throw "Policy '$displayName' was not deployed because its security profile '$ProfileLabel' did not deploy fully: $(@($SyncErrors.resultText) -join '; ')"
+            }
+            $GsaControl.profileId = $Sync.ProfileId
         }
     }
     $JSONobj.PSObject.Properties.Remove('LocationInfo')

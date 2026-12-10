@@ -15,6 +15,8 @@ function Get-CIPPIntuneDefinitionIndex {
         is about a third of the size of the parsed collection, then hands the same instance to
         every subsequent caller. Callers must treat the result as read-only.
 
+        Each definition also carries its categoryName, one shared string per distinct category.
+
         Lookups are ordinal-case-insensitive to match the -eq comparisons this replaced. Indexing a
         missing key returns $null, the same as the hashtable it replaced; indexing a $null key
         throws, so callers must keep guarding for that.
@@ -55,6 +57,7 @@ function Get-CIPPIntuneDefinitionIndex {
     }
 
     $Index = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $CategoryNames = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
 
     try {
         # ReadAllText over Get-Content: the file is one 18MB line, so Get-Content pays to split it
@@ -77,19 +80,37 @@ function Get-CIPPIntuneDefinitionIndex {
         # Definitions without options are the common case; leaving this $null keeps the projection
         # small and lets callers test it before attempting a lookup.
         $Options = $null
+        $RequiredChildIds = $null
         if ($Definition.options) {
             $Options = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             foreach ($Option in $Definition.options) {
                 if ($null -eq $Option.id) { continue }
                 $Options["$($Option.id)"] = "$($Option.displayName)"
+                if ($Option.requiredChildIds) {
+                    $RequiredChildIds ??= [System.Collections.Generic.Dictionary[string, string[]]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                    $RequiredChildIds["$($Option.id)"] = [string[]]$Option.requiredChildIds
+                }
+            }
+        }
+
+        $CategoryName = $null
+        if ($Definition.categoryName) {
+            $CategoryKey = "$($Definition.categoryName)"
+            if (-not $CategoryNames.TryGetValue($CategoryKey, [ref]$CategoryName)) {
+                $CategoryName = $CategoryKey
+                $CategoryNames[$CategoryKey] = $CategoryName
             }
         }
 
         # A definition with no display name stringifies to '', which is falsy - the call sites
         # already treat that as "no label" and fall back to the setting id.
         $Index[$Id] = @{
-            displayName = "$($Definition.displayName)"
-            options     = $Options
+            displayName      = "$($Definition.displayName)"
+            options          = $Options
+            requiredChildIds = $RequiredChildIds
+            minimumCount     = $Definition.minimumCount
+            maximumCount     = $Definition.maximumCount
+            categoryName     = $CategoryName
         }
     }
 

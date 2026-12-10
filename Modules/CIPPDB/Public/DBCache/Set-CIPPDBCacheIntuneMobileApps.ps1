@@ -25,11 +25,14 @@ function Set-CIPPDBCacheIntuneMobileApps {
         $TestResult = Test-CIPPStandardLicense -StandardName 'IntuneMobileAppsCache' -TenantFilter $TenantFilter -Preset Intune -SkipLog
         if ($TestResult -eq $false) {
             Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message 'Tenant does not have Intune license, skipping mobile apps cache' -sev Debug
+            # A license skip is still a completed collection: record the authoritative empty set
+            # so collect-on-miss does not re-run this collector forever on unlicensed tenants.
+            Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneMobileApps' -Data @() -AddCount -ClearOnEmpty
             return
         }
 
         Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message 'Caching Intune mobile apps' -sev Debug
-        $Apps = New-GraphGetRequest -uri 'https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?$top=999&$select=id,displayName,description,publisher,isAssigned,createdDateTime,lastModifiedDateTime' -tenantid $TenantFilter
+        $Apps = New-GraphGetRequest -uri 'https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?$top=999&$select=id,displayName,description,publisher,isAssigned,createdDateTime,lastModifiedDateTime,notes,microsoft.graph.win32LobApp/displayVersion' -tenantid $TenantFilter
         if (-not $Apps) { $Apps = @() }
 
         Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneMobileApps' -Data @($Apps) -AddCount -ClearOnEmpty

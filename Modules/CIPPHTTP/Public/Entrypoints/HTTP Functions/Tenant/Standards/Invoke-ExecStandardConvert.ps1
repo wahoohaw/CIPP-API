@@ -8,6 +8,13 @@ function Invoke-ExecStandardConvert {
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
 
+    $APIName = $Request.Params.CIPPEndpoint
+    $Headers = $Request.Headers
+    # Converted rows can target All Tenants, so only a caller with unrestricted tenant access may convert.
+    if ((Test-CIPPAccess -Request $Request -TenantList) -notcontains 'AllTenants') {
+        return ([HttpResponseContext]@{ StatusCode = [HttpStatusCode]::Forbidden; Body = "Your roles don't allow this on all tenants at once. Ask an admin to convert the legacy standards." })
+    }
+
     function Convert-SingleStandardItem {
         param(
             [Parameter(Mandatory)]
@@ -101,7 +108,7 @@ function Invoke-ExecStandardConvert {
 
             $OldStd = $OldStandard.Standards.$StdKey
             $NewStdKey = if ($StdKey -eq 'ConditionalAccess') {
-                Write-Host 'Converting ConditionalAccess to ConditionalAccessTemplate'
+                Write-Information 'Converting ConditionalAccess to ConditionalAccessTemplate'
                 'ConditionalAccessTemplate'
             } else { $StdKey }
             $IsArrayStandard = ($NewStdKey -eq 'IntuneTemplate' -or $NewStdKey -eq 'ConditionalAccessTemplate')
@@ -198,10 +205,12 @@ function Invoke-ExecStandardConvert {
     foreach ($OldStd in $StandardsToConvert) {
         $Converted = Convert-OldStandardToNewFormat $OldStd ($AllTenantsExclusions)
         $GUID = [guid]::NewGuid()
-        $Converted | Add-Member -NotePropertyName 'GUID' -NotePropertyValue $GUID -Force
-        $Converted | Add-Member -NotePropertyName 'createdAt' -NotePropertyValue ((Get-Date).ToUniversalTime()) -Force
-        $Converted | Add-Member -NotePropertyName 'updatedBy' -NotePropertyValue 'System' -Force
-        $Converted | Add-Member -NotePropertyName 'updatedAt' -NotePropertyValue (Get-Date).ToUniversalTime() -Force
+        $Converted | Add-Member -NotePropertyMembers ([ordered]@{
+                GUID      = $GUID
+                createdAt = ((Get-Date).ToUniversalTime())
+                updatedBy = 'System'
+                updatedAt = (Get-Date).ToUniversalTime()
+            }) -Force
         $JSON = ConvertTo-Json -Depth 100 -InputObject $Converted -Compress
 
         $Table = Get-CippTable -tablename 'templates'
@@ -229,8 +238,12 @@ function Invoke-ExecStandardConvert {
         }
     }
 
+    $Result = "Successfully converted $($StandardsToConvert.Count) legacy standard(s) to new format"
+    Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Info'
+
     return ([HttpResponseContext]@{
             StatusCode = [HttpStatusCode]::OK
             Body       = 'Successfully converted legacy standards to new format'
         })
 }
+

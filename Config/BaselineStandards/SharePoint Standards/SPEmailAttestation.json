@@ -13,9 +13,7 @@
   "addedDate": "2024-07-09",
   "powershellEquivalent": "Set-SPOTenant -EmailAttestationRequired $true -EmailAttestationReAuthDays 15",
   "appliesToTest": [
-    "CIS_7_2_10",
-    "ZTNA21803",
-    "ZTNA21804"
+    "CIS_7_2_10"
   ],
   "recommendedBy": [
     "CIS",
@@ -24,6 +22,7 @@
   "requiredCapabilities": [
     "SHAREPOINTWAC",
     "SHAREPOINTSTANDARD",
+    "SHAREPOINTDESKLESS",
     "SHAREPOINTENTERPRISE",
     "SHAREPOINTENTERPRISE_EDU",
     "ONEDRIVE_BASIC",
@@ -45,6 +44,7 @@
   "read": {
     "cacheType": "SPOTenant"
   },
+  "writeTarget": "spoTenant",
   "remediate": {
     "executor": "SPOTenant",
     "properties": {

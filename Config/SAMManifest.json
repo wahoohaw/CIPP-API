@@ -15,6 +15,10 @@
       "resourceAppId": "aeb86249-8ea3-49e2-900b-54cc8e308f85",
       "resourceAccess": [
         {
+          "id": "78ff4d1f-611d-4a41-9989-698762b46a0e",
+          "type": "Role"
+        },
+        {
           "id": "fc946a4f-bc4d-413b-a090-b2c86113ec4f",
           "type": "Scope"
         }
@@ -23,6 +27,10 @@
     {
       "resourceAppId": "00000003-0000-0000-c000-000000000000",
       "resourceAccess": [
+        {
+          "id": "89b20d8a-76e2-4057-867b-9961f800b9a4",
+          "type": "Role"
+        },
         {
           "id": "ed31732f-9495-47ed-ba3b-4ed0948c1c64",
           "type": "Role"
@@ -216,6 +224,18 @@
           "type": "Role"
         },
         {
+          "id": "ed4fca05-be46-441f-9803-1873825f8fdb",
+          "type": "Role"
+        },
+        {
+          "id": "243cded2-bd16-4fd6-a953-ff8177894c3d",
+          "type": "Role"
+        },
+        {
+          "id": "a96d855f-016b-47d7-b51c-1218a98d791c",
+          "type": "Role"
+        },
+        {
           "id": "19b94e34-907c-4f43-bde9-38b1909ed408",
           "type": "Role"
         },
@@ -372,6 +392,14 @@
           "type": "Scope"
         },
         {
+          "id": "34d3bd24-f6a6-468c-b67c-0c365c1d6410",
+          "type": "Scope"
+        },
+        {
+          "id": "f37235e8-90a0-4189-93e2-e55b53867ccd",
+          "type": "Scope"
+        },
+        {
           "id": "2f9ee017-59c1-4f1d-9472-bd5529a7b311",
           "type": "Scope"
         },
@@ -512,6 +540,10 @@
           "type": "Scope"
         },
         {
+          "id": "471f2a7f-2a42-4d45-a2bf-594d0838070d",
+          "type": "Scope"
+        },
+        {
           "id": "55896846-df78-47a7-aa94-8d3d4442ca7f",
           "type": "Scope"
         },
@@ -612,6 +644,10 @@
           "type": "Role"
         },
         {
+          "id": "edb419d6-7edc-42a3-9345-509bfdf5d87c",
+          "type": "Role"
+        },
+        {
           "id": "31e08e0a-d3f7-4ca2-ac39-7343fb83e8ad",
           "type": "Role"
         },
@@ -630,6 +666,14 @@
         {
           "id": "3bc15058-7858-4141-b24f-ae43b4e80b52",
           "type": "Scope"
+        },
+        {
+          "id": "b10642fc-a6cf-4c46-87f9-e1f96c2a18aa",
+          "type": "Role"
+        },
+        {
+          "id": "f0c341be-8348-4989-8e43-660324294538",
+          "type": "Role"
         }
       ]
     },
@@ -707,6 +751,10 @@
         {
           "id": "678536fe-1083-478a-9c59-b99265e6b0d3",
           "type": "Role"
+        },
+        {
+          "id": "741f803b-c850-494e-b5df-cde7c675a1ca",
+          "type": "Role"
         }
       ]
     },
@@ -727,8 +775,33 @@
           "type": "Role"
         },
         {
+          "id": "ea8291d3-4b9a-44b5-bc3a-6cea3026dc79",
+          "type": "Role"
+        },
+        {
+          "id": "7e4e1300-e1b9-4102-88ba-f0cb6e6d5974",
+          "type": "Role"
+        },
+        {
+          "id": "a86d9824-b2b6-45f8-b042-16bc4922ed4e",
+          "type": "Role"
+        },
+        {
+          "id": "fc511a58-3adf-4d71-af24-00f13e35e479",
+          "type": "Role"
+        },
+        {
           "id": "63a677ce-818c-4409-9d12-5c6d2e2a6bfe",
           "type": "Scope"
+        }
+      ]
+    },
+    {
+      "resourceAppId": "09abbdfd-ed23-44ee-a2d9-a627aa1c90f3",
+      "resourceAccess": [
+        {
+          "id": "68067c9d-a1be-4603-b095-3eaf54a42510",
+          "type": "Role"
         }
       ]
     }

@@ -13,7 +13,7 @@
 
 BeforeAll {
     $script:RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
-    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines'
+    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public'
 
     # Parameter binding is case-insensitive, so one casing per name covers every call site.
     function New-GraphPostRequest { param($tenantid, $uri, $Type, $Body, $AsApp, $ContentType, $AddedHeaders) }
@@ -23,10 +23,12 @@ BeforeAll {
     function Write-LogMessage { param($API, $tenant, $message, $Sev, $LogData) }
     function Set-CIPPDBCacheUsers { param($TenantFilter) }
 
-    . (Join-Path $Baselines 'Invoke-CIPPBaselineGraphRequest.ps1')
-    . (Join-Path $Baselines 'Invoke-CIPPBaselineExoRequest.ps1')
-    . (Join-Path $Baselines 'Invoke-CIPPBaselineDeviceRegistrationPolicy.ps1')
-    . (Join-Path $Baselines 'Invoke-CIPPBaselineGraphBulkSweep.ps1')
+    . (Join-Path $Baselines 'Helpers/Get-CIPPBaselineCommand.ps1')
+    . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineGraphRequest.ps1')
+    . (Join-Path $Baselines 'Helpers/Expand-CIPPBaselineToken.ps1')
+    . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineExoRequest.ps1')
+    . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineDeviceRegistrationPolicy.ps1')
+    . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineGraphBulkSweep.ps1')
 
     # $batch answers one response per request, keyed by the id the caller supplied.
     function New-BulkSuccess { param($Requests) @($Requests | ForEach-Object { [PSCustomObject]@{ id = $_.id; status = 204 } }) }
@@ -105,6 +107,80 @@ Describe 'Invoke-CIPPBaselineExoRequest' {
         Invoke-CIPPBaselineExoRequest -Remediate $Spec -TenantFilter $script:Tenant -Current $null
         Should -Invoke New-ExoRequest -Times 1 -ParameterFilter {
             $cmdParams['Identity'] -eq 'Default' -and $cmdParams['NotifyOutboundSpam'] -eq $true
+        }
+    }
+
+    It 'skips a step whose only param is an empty GenericHashTable edit' {
+        # An empty %allowListAdd% variable renders Add as null/empty - Exchange rejects
+        # that with "MultiValuedProperty collections cannot contain null values".
+        $Spec = @{ cmdlets = @(@{
+                    cmdlet = 'Set-ExternalInOutlook'
+                    params = @{ AllowList = @{ '@odata.type' = '#Exchange.GenericHashTable'; Add = $null } }
+                }) } | ConvertTo-Spec
+        Invoke-CIPPBaselineExoRequest -Remediate $Spec -TenantFilter $script:Tenant -Current $null
+        Should -Invoke New-ExoRequest -Times 0 -Exactly
+    }
+
+    It 'drops only the empty edit from a mixed step, keeping the other params' {
+        $Spec = @{ cmdlets = @(@{
+                    cmdlet = 'Set-ExternalInOutlook'
+                    params = @{
+                        Enabled   = $true
+                        AllowList = @{ '@odata.type' = '#Exchange.GenericHashTable'; Add = @(); Remove = $null }
+                    }
+                }) } | ConvertTo-Spec
+        Invoke-CIPPBaselineExoRequest -Remediate $Spec -TenantFilter $script:Tenant -Current $null
+        Should -Invoke New-ExoRequest -Times 1 -Exactly -ParameterFilter {
+            $cmdParams.ContainsKey('Enabled') -and -not $cmdParams.ContainsKey('AllowList')
+        }
+    }
+
+    It 'strips null/empty entries out of a non-empty Add array before sending' {
+        $Spec = @{ cmdlets = @(@{
+                    cmdlet = 'Set-ExternalInOutlook'
+                    params = @{ AllowList = @{ '@odata.type' = '#Exchange.GenericHashTable'; Add = @('contoso.com', $null, '') } }
+                }) } | ConvertTo-Spec
+        Invoke-CIPPBaselineExoRequest -Remediate $Spec -TenantFilter $script:Tenant -Current $null
+        Should -Invoke New-ExoRequest -Times 1 -Exactly -ParameterFilter {
+            (@($cmdParams['AllowList'].Add) -join ',') -eq 'contoso.com'
+        }
+    }
+
+    It 'sends a non-empty GenericHashTable edit unchanged' {
+        $Spec = @{ cmdlets = @(@{
+                    cmdlet = 'Set-ExternalInOutlook'
+                    params = @{ AllowList = @{ '@odata.type' = '#Exchange.GenericHashTable'; Add = @('contoso.com') } }
+                }) } | ConvertTo-Spec
+        Invoke-CIPPBaselineExoRequest -Remediate $Spec -TenantFilter $script:Tenant -Current $null
+        Should -Invoke New-ExoRequest -Times 1 -Exactly -ParameterFilter {
+            $cmdParams.ContainsKey('AllowList') -and @($cmdParams['AllowList'].Add) -contains 'contoso.com'
+        }
+    }
+
+    It 'keeps a legitimate falsy entry (0) in a non-empty Add array' {
+        # Where-Object { $_ } would also drop 0/$false - only null and blank strings are empty.
+        $Spec = @{ cmdlets = @(@{
+                    cmdlet = 'Set-ExternalInOutlook'
+                    params = @{ AllowList = @{ '@odata.type' = '#Exchange.GenericHashTable'; Add = @(0, $null, '') } }
+                }) } | ConvertTo-Spec
+        Invoke-CIPPBaselineExoRequest -Remediate $Spec -TenantFilter $script:Tenant -Current $null
+        Should -Invoke New-ExoRequest -Times 1 -Exactly -ParameterFilter {
+            @($cmdParams['AllowList'].Add).Count -eq 1 -and @($cmdParams['AllowList'].Add)[0] -eq 0
+        }
+    }
+
+    It 'passes null, numeric and other non-object params through unchanged' {
+        # A null/scalar param indexed the same way as a GenericHashTable edit threw
+        # "Cannot index into a null array." and failed the whole remediation.
+        $Spec = @{ cmdlets = @(@{
+                    cmdlet = 'Set-Thing'
+                    params = @{ Identity = 'x'; Nullable = $null; Count = 0 }
+                }) } | ConvertTo-Spec
+        Invoke-CIPPBaselineExoRequest -Remediate $Spec -TenantFilter $script:Tenant -Current $null
+        Should -Invoke New-ExoRequest -Times 1 -Exactly -ParameterFilter {
+            $cmdParams.ContainsKey('Identity') -and $cmdParams['Identity'] -eq 'x' -and
+            $cmdParams.ContainsKey('Nullable') -and $null -eq $cmdParams['Nullable'] -and
+            $cmdParams.ContainsKey('Count') -and $cmdParams['Count'] -eq 0
         }
     }
 }
@@ -192,6 +268,31 @@ Describe 'Invoke-CIPPBaselineDeviceRegistrationPolicy' {
         { Invoke-CIPPBaselineDeviceRegistrationPolicy -Remediate $Spec -TenantFilter $script:Tenant -Current $null } | Should -Throw '*nothing configured*'
         Should -Invoke New-GraphPostRequest -Times 0
     }
+
+    It 'writes the join groups the prepare hook resolved' {
+        $Spec = @{ set = @{ 'azureADJoin.allowedToJoin' = @{ '@odata.type' = '#microsoft.graph.enumeratedDeviceRegistrationMembership'; users = $null; groups = $null } } } | ConvertTo-Spec
+        $Current = [PSCustomObject]@{ allowedToJoinGroupIds = @('aaaa-1', 'bbbb-2') }
+        Invoke-CIPPBaselineDeviceRegistrationPolicy -Remediate $Spec -TenantFilter $script:Tenant -Current $Current
+        Should -Invoke New-GraphPostRequest -Times 1 -ParameterFilter {
+            $Join = ($Body | ConvertFrom-Json).azureADJoin.allowedToJoin
+            ($Join.groups -join ',') -eq 'aaaa-1,bbbb-2' -and @($Join.users).Count -eq 0
+        }
+    }
+
+    It 'writes the join users the prepare hook resolved and keeps the live groups the baseline leaves blank' {
+        Mock New-GraphGetRequest {
+            $Policy = New-SamplePolicy
+            $Policy.azureADJoin.allowedToJoin = [PSCustomObject]@{ '@odata.type' = '#microsoft.graph.enumeratedDeviceRegistrationMembership'; users = @('portal-user'); groups = @('portal-group') }
+            $Policy
+        }
+        $Spec = @{ set = @{ 'azureADJoin.allowedToJoin' = @{ '@odata.type' = '#microsoft.graph.enumeratedDeviceRegistrationMembership'; users = $null; groups = $null } } } | ConvertTo-Spec
+        $Current = [PSCustomObject]@{ allowedToJoinUserIds = @('uuuu-1') }
+        Invoke-CIPPBaselineDeviceRegistrationPolicy -Remediate $Spec -TenantFilter $script:Tenant -Current $Current
+        Should -Invoke New-GraphPostRequest -Times 1 -ParameterFilter {
+            $Join = ($Body | ConvertFrom-Json).azureADJoin.allowedToJoin
+            ($Join.users -join ',') -eq 'uuuu-1' -and ($Join.groups -join ',') -eq 'portal-group'
+        }
+    }
 }
 
 Describe 'Invoke-CIPPBaselineGraphBulkSweep' {
@@ -210,6 +311,16 @@ Describe 'Invoke-CIPPBaselineGraphBulkSweep' {
             @($Requests)[0].url -eq '/users/a-1' -and @($Requests)[1].url -eq '/users/b-2' -and
             @($Requests)[0].body.accountEnabled -eq $false
         }
+    }
+
+    It 'sends a sequential group one request per batch, in order' {
+        # Global Secure Access loses concurrent rule writes to one forwarding policy.
+        $Current = @{ targets = @(@{ id = 'a-1' }, @{ id = 'b-2' }, @{ id = 'c-3' }) } | ConvertTo-Spec
+        $Spec = @{ writes = @(@{ method = 'DELETE'; uri = 'rules/%id%'; sequential = $true }) } | ConvertTo-Spec
+        $script:Batches = [System.Collections.Generic.List[string]]::new()
+        Mock New-GraphBulkRequest { $script:Batches.Add((@($Requests).ForEach({ $_.url }) -join ',')); New-BulkSuccess -Requests $Requests }
+        Invoke-CIPPBaselineGraphBulkSweep -Remediate $Spec -TenantFilter $script:Tenant -Current $Current
+        @($script:Batches) | Should -Be @('/rules/a-1', '/rules/b-2', '/rules/c-3')
     }
 
     It 'keeps a per-object token its JSON type' {
@@ -344,8 +455,8 @@ Describe 'Number variable rendering' {
 
 Describe 'Invoke-CIPPBaselineExoBulkSweep' {
     BeforeAll {
-        . (Join-Path $Baselines 'Invoke-CIPPBaselineExoBulkSweep.ps1')
-        function New-ExoBulkRequest { param($tenantid, $cmdletArray, $useSystemMailbox, $Anchor, $NoAuthCheck, $Select, $ReturnWithCommand, [switch]$Compliance, [switch]$AsApp) }
+        . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineExoBulkSweep.ps1')
+        function New-ExoBulkRequest { param($tenantid, $cmdletArray, $useSystemMailbox, $Anchor, $NoAuthCheck, $Select, $ReturnWithCommand, [int]$MaxConcurrency = 1, [switch]$Compliance, [switch]$AsApp) }
         function Set-CIPPDBCacheMailboxes { param($TenantFilter, $Types) }
     }
     BeforeEach {
@@ -372,6 +483,20 @@ Describe 'Invoke-CIPPBaselineExoBulkSweep' {
         $Spec = @{ writes = @(@{ cmdlet = 'Set-Mailbox'; params = @{ Identity = '%id%' } }) } | ConvertTo-Spec
         Invoke-CIPPBaselineExoBulkSweep -Remediate $Spec -TenantFilter $script:Tenant -Current $Current
         Should -Invoke New-ExoBulkRequest -Times 1 -ParameterFilter { @($cmdletArray)[0].OperationGuid -eq 'a@contoso.com' }
+    }
+
+    It 'fans out 16 batches at once unless the write group sets its own concurrency' {
+        $Current = @{ targets = @(@{ id = 'a@contoso.com' }) } | ConvertTo-Spec
+        $Spec = @{ writes = @(@{ cmdlet = 'Set-Mailbox'; params = @{ Identity = '%id%' } }) } | ConvertTo-Spec
+        Invoke-CIPPBaselineExoBulkSweep -Remediate $Spec -TenantFilter $script:Tenant -Current $Current
+        Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter { $MaxConcurrency -eq 16 }
+    }
+
+    It 'passes the write group concurrency through to the bulk request' {
+        $Current = @{ targets = @(@{ id = 'a@contoso.com' }) } | ConvertTo-Spec
+        $Spec = @{ writes = @(@{ cmdlet = 'Set-Mailbox'; concurrency = 8; params = @{ Identity = '%id%' } }) } | ConvertTo-Spec
+        Invoke-CIPPBaselineExoBulkSweep -Remediate $Spec -TenantFilter $script:Tenant -Current $Current
+        Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter { $MaxConcurrency -eq 8 }
     }
 
     It 'does nothing when there is nothing to sweep' {
@@ -423,7 +548,7 @@ Describe 'Invoke-CIPPBaselineQuarantineRequestAlert' {
     # The 'Allow extra addresses' switch decides whether the write preserves recipients it did
     # not add. Getting this wrong silently deletes somebody's notification address.
     BeforeAll {
-        . (Join-Path $Baselines 'Invoke-CIPPBaselineQuarantineRequestAlert.ps1')
+        . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineQuarantineRequestAlert.ps1')
         $script:AlertName = 'CIPP User requested to release a quarantined message'
     }
     BeforeEach {
@@ -510,5 +635,33 @@ Describe 'Invoke-CIPPBaselineQuarantineRequestAlert' {
         $Spec = @{ state = 'removed' } | ConvertTo-Spec
         { Invoke-CIPPBaselineQuarantineRequestAlert -Remediate $Spec -TenantFilter $script:Tenant -Current $null } | Should -Throw '*could not read the existing alert*'
         Should -Invoke New-ExoRequest -Times 0 -ParameterFilter { $cmdlet -eq 'Remove-ProtectionAlert' }
+    }
+}
+
+Describe 'Invoke-CIPPBaselineIntuneTemplate assignment mode' {
+    BeforeAll {
+        . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/Executors/Invoke-CIPPBaselineIntuneTemplate.ps1')
+        . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Get-CIPPIntuneAssignTarget.ps1')
+        function Get-CippTable { param($tablename) @{} }
+        function Get-CIPPAzDataTableEntity { param($Filter) [PSCustomObject]@{ RowKey = 'tpl1'; JSON = '{"Displayname":"T","Description":"","Type":"Catalog","RAWJson":"{}"}' } }
+        function Repair-CIPPIntuneTemplateNesting { param($Template, $Table) $Template }
+        function Get-CIPPIntuneTemplateType { param($Type, $RawJson) 'Catalog' }
+        function Sync-CIPPReusablePolicySettings { param($TemplateInfo, $Tenant) $null }
+        function Get-CIPPTextReplacement { param($TenantFilter, $Text, [switch]$EscapeForJson) $Text }
+        function Set-CIPPIntunePolicy { param($TemplateType, $Description, $DisplayName, $RawJSON, $AssignTo, $ExcludeGroup, $tenantFilter, $AssignmentMode, $AssignmentFilterName, $AssignmentFilterType, $LevenshteinDistance) }
+    }
+    BeforeEach { Mock Set-CIPPIntunePolicy {} }
+
+    It 'replaces assignments when the template names a target' -ForEach @(
+        @{ Spec = @{ intuneTemplate = 'tpl1'; assignTo = 'AllDevices' } }
+        @{ Spec = @{ intuneTemplate = 'tpl1'; assignTo = 'customGroup'; customGroup = 'Sales' } }
+    ) {
+        Invoke-CIPPBaselineIntuneTemplate -Remediate ($Spec | ConvertTo-Spec) -TenantFilter $script:Tenant -Current $null
+        Should -Invoke Set-CIPPIntunePolicy -Times 1 -ParameterFilter { $AssignmentMode -eq 'replace' }
+    }
+
+    It 'leaves existing assignments alone for Do not assign' {
+        Invoke-CIPPBaselineIntuneTemplate -Remediate (@{ intuneTemplate = 'tpl1'; assignTo = 'On' } | ConvertTo-Spec) -TenantFilter $script:Tenant -Current $null
+        Should -Invoke Set-CIPPIntunePolicy -Times 1 -ParameterFilter { -not $AssignmentMode }
     }
 }

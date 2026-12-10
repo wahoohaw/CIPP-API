@@ -433,6 +433,24 @@ function Compare-CIPPIntuneObject {
             Compare-ObjectsRecursively -Object1 $obj1 -Object2 $obj2
         }
 
+        # 'apps' is excluded above because its ids and versions are Intune's. Only a selected-apps
+        # policy names its apps (the group types are filled by Intune), so compare those by identity.
+        # A current side read without $expand=apps has no apps (or null, once the baseline engine
+        # projects it onto the template's properties), which says nothing. Graph expands none as [].
+        $CurrentHasApps = if ($obj2 -is [System.Collections.IDictionary]) { $null -ne $obj2['apps'] } else { $null -ne $obj2.PSObject.Properties['apps'].Value }
+        if ($CompareType -contains 'AppProtection' -and $obj1.appGroupType -eq 'selectedPublicApps' -and $obj1.apps -and $CurrentHasApps) {
+            $AppIdentities = foreach ($Side in $obj1, $obj2) {
+                , @(@(foreach ($App in $Side.apps) { $App.mobileAppIdentifier.bundleId ?? $App.mobileAppIdentifier.packageId ?? $App.mobileAppIdentifier.windowsAppId }) | Sort-Object -Unique)
+            }
+            if (($AppIdentities[0] -join ', ') -ne ($AppIdentities[1] -join ', ')) {
+                $result.Add([PSCustomObject]@{
+                        Property      = 'apps'
+                        ExpectedValue = $AppIdentities[0] -join ', '
+                        ReceivedValue = $AppIdentities[1] -join ', '
+                    })
+            }
+        }
+
         if ($result.Count -eq 0) {
             return $null
         }
@@ -495,7 +513,7 @@ function Compare-CIPPIntuneObject {
                 # it guarantees permanent phantom drift, so skip it entirely.
                 if ($null -eq $child -or -not "$($child.settingDefinitionId)") { continue }
                 $childIntuneObj = $IntuneCollectionIndex[$child.settingDefinitionId]
-                $childLabel = if ($childIntuneObj?.displayName) {
+                $childLabel = if (${childIntuneObj}?.displayName) {
                     $childIntuneObj.displayName
                 } else {
                     $child.settingDefinitionId
@@ -609,7 +627,7 @@ function Compare-CIPPIntuneObject {
                 }
                 default {
                     if ($settingInstance.simpleSettingValue?.value) {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId
@@ -622,7 +640,7 @@ function Compare-CIPPIntuneObject {
                             Source = 'Reference'
                         }
                     } elseif ($settingInstance.simpleSettingCollectionValue) {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId
@@ -635,7 +653,7 @@ function Compare-CIPPIntuneObject {
                             Source = 'Reference'
                         }
                     } elseif ($settingInstance.choiceSettingValue?.value) {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId
@@ -656,7 +674,7 @@ function Compare-CIPPIntuneObject {
                             foreach ($cr in $childResults) { $cr }
                         }
                     } elseif ($settingInstance.choiceSettingCollectionValue) {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId
@@ -672,7 +690,7 @@ function Compare-CIPPIntuneObject {
                             Source = 'Reference'
                         }
                     } else {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId
@@ -709,7 +727,7 @@ function Compare-CIPPIntuneObject {
                 }
                 default {
                     if ($settingInstance.simpleSettingValue?.value) {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId
@@ -722,7 +740,7 @@ function Compare-CIPPIntuneObject {
                             Source = 'Difference'
                         }
                     } elseif ($settingInstance.simpleSettingCollectionValue) {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId
@@ -735,7 +753,7 @@ function Compare-CIPPIntuneObject {
                             Source = 'Difference'
                         }
                     } elseif ($settingInstance.choiceSettingValue?.value) {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId
@@ -756,7 +774,7 @@ function Compare-CIPPIntuneObject {
                             foreach ($cr in $childResults) { $cr }
                         }
                     } elseif ($settingInstance.choiceSettingCollectionValue) {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId
@@ -772,7 +790,7 @@ function Compare-CIPPIntuneObject {
                             Source = 'Difference'
                         }
                     } else {
-                        $label = if ($intuneObj?.displayName) {
+                        $label = if (${intuneObj}?.displayName) {
                             $intuneObj.displayName
                         } else {
                             $settingInstance.settingDefinitionId

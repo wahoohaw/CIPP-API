@@ -1,32 +1,36 @@
-# Post-remediation cache verification. A one-off's inline refresh can capture PRE-write
-# state on lag-prone Graph surfaces, and a present-but-stale cache never re-collects, so
-# the fixed drift re-detects until the next scheduled collection. These tests pin the fix:
-# the engine's GradeOnly pass persists NOTHING, and the oneoff branch re-collects exactly
-# once when the refreshed cache still grades drifted.
+# Deferred post-remediation verification. Every mode returns impact records, the run's
+# PostExecution refreshes the written caches and then compares again, and a compare that runs
+# before that refresh lands leaves the optimistic pending row alone instead of re-detecting the
+# fixed drift from the pre-write cache.
 
 BeforeAll {
     $script:RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
 
     function Write-LogMessage { param($API, $tenant, $message, $Sev, $LogData) }
     function Set-CippBaselineRunContext { param($RunId) }
+    function Set-CippUserAgentContext { param($Headers, $Source, $TaskId, $TemplateId) }
     function Update-CippQueueEntry { param($RowKey, $Status, $Name) }
     function Get-CIPPBaselineDefinition { param($Name) }
     function Get-CippTable { param($tablename) @{} }
-    function ConvertTo-CIPPODataFilterValue { param($Value, $Type) "$Value" }
+    function ConvertTo-CIPPODataFilterValue { param($Value, $Type) "$Value" -replace "'", "''" }
     function Get-CIPPAzDataTableEntity { param($Filter) }
+    function Add-CIPPAzDataTableEntity { param($Entity, [switch]$Force) }
     function Remove-CIPPAzDataTableEntity { param($Entity, [switch]$Force) }
-    function Add-CIPPBaselineHistoryEvent { param($TenantFilter, $Standard, $Mode, $TriggeredBy, $Outcome, $Detail, $RunId, $Remediated) }
+    function Add-CIPPBaselineHistoryEvent { param($TenantFilter, $Standard, $Mode, $TriggeredBy, $Outcome, $Detail, $Diff, $RunId, $Remediated) }
     function Set-CIPPBaselineResult { param($Result, $Prior, $RunId) }
     function Send-CIPPBaselineAlert { param($Result) }
     function New-CIPPDbRequest { param($TenantFilter, $Type, $Fields) }
     function Get-CIPPTextReplacement { param($TenantFilter, $Text, [switch]$EscapeForJson) $Text }
     function Get-CIPPTenantCapabilities { param($TenantFilter) }
     function Wait-CIPPBaselineCacheReady { param($TenantFilter, $Definition, $RunId) $false }
+    function Get-CIPPDbItem { param($TenantFilter, $Type, [switch]$CountsOnly) }
     function Set-CIPPDBCacheTestCache { param($TenantFilter) }
 
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Get-CIPPIntuneCompareExclusions.ps1')
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Compare-CIPPIntuneObject.ps1')
-    . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines/Invoke-CIPPBaselineStandard.ps1')
+    . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/Helpers/Get-CIPPBaselineCommand.ps1')
+    . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/Helpers/Expand-CIPPBaselineToken.ps1')
+    . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/Helpers/Invoke-CIPPBaselineStandard.ps1')
     . (Join-Path $script:RepoRoot 'Modules/CIPPActivityTriggers/Public/Entrypoints/Activity Triggers/Baselines/Push-CIPPBaselineStandard.ps1')
 
     $script:Tenant = 'contoso.onmicrosoft.com'
@@ -77,6 +81,21 @@ Describe 'Invoke-CIPPBaselineStandard -GradeOnly' {
         (Invoke-CIPPBaselineStandard -Item $script:EngineItem -Mode 'oneoff' -GradeOnly).Compliant | Should -BeFalse
     }
 
+    It 'PasswordChangeAfterSecureSignIn grades a tenant without the preview property as off' {
+        # Tenants where the preview has not landed return the Password configuration without
+        # allowPasswordChangeAfterSecureSignIn. That is Microsoft's default (off), not a gap.
+        $Real = Get-Content (Join-Path $script:RepoRoot 'Config/BaselineStandards/Entra (AAD) Standards/PasswordChangeAfterSecureSignIn.json') -Raw | ConvertFrom-Json
+        Mock Get-CIPPBaselineDefinition { $Real }
+        Mock New-CIPPDbRequest { [PSCustomObject]@{ authenticationMethodConfigurations = @([PSCustomObject]@{ id = 'Password'; state = 'enabled' }) } }
+        $Item = $script:EngineItem + @{}
+        $Item.Standard = $Item.BaseName = 'PasswordChangeAfterSecureSignIn'
+
+        $Item.Variables = [PSCustomObject]@{ state = $false }
+        (Invoke-CIPPBaselineStandard -Item $Item -Mode 'oneoff' -GradeOnly).Compliant | Should -BeTrue
+        $Item.Variables = [PSCustomObject]@{ state = $true }
+        (Invoke-CIPPBaselineStandard -Item $Item -Mode 'oneoff' -GradeOnly).Compliant | Should -BeFalse
+    }
+
     It 'a verification that CRASHES returns null without overwriting the optimistic row' {
         Mock New-CIPPDbRequest { throw 'transient table outage' }
         Invoke-CIPPBaselineStandard -Item $script:EngineItem -Mode 'oneoff' -GradeOnly | Should -BeNullOrEmpty
@@ -88,6 +107,71 @@ Describe 'Invoke-CIPPBaselineStandard -GradeOnly' {
         $Result = Invoke-CIPPBaselineStandard -Item $script:EngineItem -Mode 'compare'
         $Result.Compliant | Should -BeTrue
         Should -Invoke Set-CIPPBaselineResult -Times 1 -Exactly
+    }
+}
+
+Describe 'Invoke-CIPPBaselineStandard pending verification' {
+    BeforeEach {
+        $script:Now = [int64]([datetimeoffset]::UtcNow.ToUnixTimeSeconds())
+        $script:PendingPrior = [PSCustomObject]@{
+            PartitionKey = $script:Tenant; RowKey = 'TestStd'; StandardName = 'TestStd'; Status = 'Compliant'
+            PendingVerification = $true; LastRemediated = $script:Now - 60; LastRun = $script:Now - 60
+        }
+        $script:Persisted = $null
+        Mock Get-CIPPBaselineDefinition { $script:Definition }
+        Mock Get-CIPPAzDataTableEntity { $script:PendingPrior }
+        Mock New-CIPPDbRequest { [PSCustomObject]@{ enabled = $true } }
+        Mock Set-CIPPBaselineResult { $script:Persisted = $Result }
+        Mock Add-CIPPBaselineHistoryEvent { }
+        Mock Send-CIPPBaselineAlert { }
+        Mock Remove-CIPPAzDataTableEntity { }
+        Mock Write-LogMessage { }
+    }
+
+    It 'leaves a pending row untouched while the cache predates the remediation' {
+        Mock Get-CIPPDbItem { [PSCustomObject]@{ DataCount = 1; Timestamp = [datetimeoffset]::UtcNow.AddMinutes(-10) } }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:EngineItem -Mode 'compare'
+        $Result.Outcome | Should -Be 'Skipped-NoCache'
+        $Result.Status | Should -Be 'Compliant'
+        $Result.PendingVerification | Should -BeTrue
+        Should -Invoke New-CIPPDbRequest -Times 0 -Exactly
+        Should -Invoke Set-CIPPBaselineResult -Times 0 -Exactly
+    }
+
+    It 'grades and clears pending once the cache is newer than the remediation' {
+        Mock Get-CIPPDbItem { [PSCustomObject]@{ DataCount = 1; Timestamp = [datetimeoffset]::UtcNow } }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:EngineItem -Mode 'compare'
+        $Result.Outcome | Should -Be 'Compliant'
+        $script:Persisted.PendingVerification | Should -BeFalse
+    }
+
+    It 'a fresh cache that still drifts replaces the optimistic row with Drift' {
+        Mock Get-CIPPDbItem { [PSCustomObject]@{ DataCount = 1; Timestamp = [datetimeoffset]::UtcNow } }
+        Mock New-CIPPDbRequest { [PSCustomObject]@{ enabled = $false } }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:EngineItem -Mode 'compare'
+        $Result.Status | Should -Be 'Drift'
+        $script:Persisted.PendingVerification | Should -BeFalse
+    }
+
+    It 'a forced run grades even while the cache is older' {
+        Mock Get-CIPPDbItem { [PSCustomObject]@{ DataCount = 1; Timestamp = [datetimeoffset]::UtcNow.AddMinutes(-10) } }
+        $null = Invoke-CIPPBaselineStandard -Item $script:EngineItem -Mode 'compare' -Force
+        Should -Invoke Set-CIPPBaselineResult -Times 1 -Exactly
+    }
+
+    It 'stops waiting a day after the remediation so a cache that never refreshes cannot hide drift' {
+        $script:PendingPrior.LastRemediated = $script:Now - 90000
+        Mock Get-CIPPDbItem { [PSCustomObject]@{ DataCount = 1; Timestamp = [datetimeoffset]::UtcNow.AddDays(-2) } }
+        $null = Invoke-CIPPBaselineStandard -Item $script:EngineItem -Mode 'compare'
+        Should -Invoke Set-CIPPBaselineResult -Times 1 -Exactly
+    }
+
+    It 'an error during the verifying compare keeps the row pending' {
+        Mock Get-CIPPDbItem { [PSCustomObject]@{ DataCount = 1; Timestamp = [datetimeoffset]::UtcNow } }
+        Mock New-CIPPDbRequest { throw 'transient table outage' }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:EngineItem -Mode 'compare'
+        $Result.Outcome | Should -Be 'Error'
+        $script:Persisted.PendingVerification | Should -BeTrue
     }
 }
 
@@ -150,7 +234,7 @@ Describe 'Invoke-CIPPBaselineStandard render option-unwrap' {
 
 Describe 'Invoke-CIPPBaselineGraphBulkSweep batch ids' {
     BeforeAll {
-        . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines/Invoke-CIPPBaselineGraphBulkSweep.ps1')
+        . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/Executors/Invoke-CIPPBaselineGraphBulkSweep.ps1')
         function New-GraphBulkRequest { param($tenantid, $Requests, $scope, $asapp, $Version) }
     }
 
@@ -195,7 +279,7 @@ Describe 'Get-CIPPBaselineDisableInactiveUsersState exclusions' {
         function Get-CIPPBaselineCacheRows { param($TenantFilter, $Type, $CollectorType, $CollectorArgs) }
         function Test-CIPPBaselineCacheCollected { param($TenantFilter, $Type) $true }
         function New-GraphGetRequest { param($uri, $tenantid, $AsApp, $scope) }
-        . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines/Get-CIPPBaselineDisableInactiveUsersState.ps1')
+        . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/PrepareHooks/Get-CIPPBaselineDisableInactiveUsersState.ps1')
     }
 
     It 'excluded accounts are never offenders - a breakglass account must not be sweep-disabled' {
@@ -215,7 +299,7 @@ Describe 'Get-CIPPBaselineDisableInactiveUsersState exclusions' {
 Describe 'Invoke-CIPPBaselineExoPolicyRule extraPolicyParams' {
     BeforeAll {
         function New-ExoRequest { param($tenantid, $cmdlet, $cmdParams, $useSystemMailbox) }
-        . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines/Invoke-CIPPBaselineExoPolicyRule.ps1')
+        . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/Executors/Invoke-CIPPBaselineExoPolicyRule.ps1')
     }
 
     It 'merges hook-derived policy params over the rendered spec - grade and write share one derivation' {
@@ -244,7 +328,7 @@ Describe 'Invoke-CIPPBaselineEnableFIDO2 passkey profile normalization' {
     BeforeAll {
         function New-GraphGetRequest { param($uri, $tenantid, $AsApp) }
         function New-GraphPostRequest { param($uri, $tenantid, $type, $body, $AsApp, $ContentType) }
-        . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines/Invoke-CIPPBaselineEnableFIDO2.ps1')
+        . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/Executors/Invoke-CIPPBaselineEnableFIDO2.ps1')
     }
 
     It 'gives profiles missing keyRestrictions the neutral shape before the PATCH - Graph validates the whole config' {
@@ -314,7 +398,7 @@ Describe 'Get-CIPPBaselineDetectCADriftState SharePoint side-effect policies' {
     BeforeAll {
         function Get-CIPPDbItem { param($TenantFilter, $Type, [switch]$CountsOnly) }
         function Get-CIPPBaselineWorkItems { param($TenantFilter) }
-        . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines/Get-CIPPBaselineDetectCADriftState.ps1')
+        . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/PrepareHooks/Get-CIPPBaselineDetectCADriftState.ps1')
     }
     BeforeEach {
         Mock Get-CIPPAzDataTableEntity { @() }
@@ -341,68 +425,32 @@ Describe 'Get-CIPPBaselineDetectCADriftState SharePoint side-effect policies' {
     }
 }
 
-Describe 'Push-CIPPBaselineStandard oneoff verification' {
+Describe 'Push-CIPPBaselineStandard deferred verification' {
     BeforeEach {
-        $script:GradeCalls = 0
         Mock Set-CippBaselineRunContext { }
+        Mock Set-CippUserAgentContext { }
         Mock Set-CIPPDBCacheTestCache { }
-        Mock Start-Sleep { }
-        Mock Write-LogMessage { }
+        Mock Add-CIPPAzDataTableEntity { }
+        Mock Invoke-CIPPBaselineStandard { [PSCustomObject]@{ Remediated = $true; CacheType = @('TestCache') } }
         $script:PushItem = @{
             RunId = 'run-1'; Mode = 'oneoff'; TriggeredBy = 'operator@contoso.com'
-            Item  = @{ TenantFilter = $script:Tenant; Standard = 'TestStd'; BaseName = 'TestStd' }
+            Item  = @{ TenantFilter = $script:Tenant; Standard = 'TestStd'; BaseName = 'TestStd'; TemplateId = 'tpl-1' }
         }
     }
 
-    It 'fresh on the first grade: one refresh, one grade, no sleep, no warning' {
-        Mock Invoke-CIPPBaselineStandard {
-            if ($GradeOnly) { $script:GradeCalls++; return [PSCustomObject]@{ Compliant = $true } }
-            [PSCustomObject]@{ Remediated = $true; CacheType = @('TestCache') }
-        }
-        Push-CIPPBaselineStandard -Item $script:PushItem
-        Should -Invoke Set-CIPPDBCacheTestCache -Times 1 -Exactly
-        $script:GradeCalls | Should -Be 1
-        Should -Invoke Start-Sleep -Times 0 -Exactly
-        Should -Invoke Write-LogMessage -Times 0 -Exactly -ParameterFilter { $Sev -eq 'Warning' }
+    It 'attributes its outbound requests to the baseline template' {
+        $null = Push-CIPPBaselineStandard -Item $script:PushItem
+        Should -Invoke Set-CippUserAgentContext -Times 1 -Exactly -ParameterFilter { $Source -eq 'baseline' -and $TemplateId -eq 'tpl-1' }
     }
 
-    It 'stale then fresh: waits for propagation, collects a SECOND time, ends quiet' {
-        # The whole point of the fix - the first refresh captured pre-write state, the
-        # retry after the backoff captures the real one.
-        Mock Invoke-CIPPBaselineStandard {
-            if ($GradeOnly) { $script:GradeCalls++; return [PSCustomObject]@{ Compliant = ($script:GradeCalls -ge 2) } }
-            [PSCustomObject]@{ Remediated = $true; CacheType = @('TestCache') }
-        }
-        Push-CIPPBaselineStandard -Item $script:PushItem
-        Should -Invoke Set-CIPPDBCacheTestCache -Times 2 -Exactly
-        Should -Invoke Start-Sleep -Times 1 -Exactly
-        $script:GradeCalls | Should -Be 2
-        Should -Invoke Write-LogMessage -Times 0 -Exactly -ParameterFilter { $Sev -eq 'Warning' }
-    }
-
-    It 'still stale after BOTH retries: warns and STOPS - two growing backoffs, never a loop' {
-        Mock Invoke-CIPPBaselineStandard {
-            if ($GradeOnly) { $script:GradeCalls++; return [PSCustomObject]@{ Compliant = $false } }
-            [PSCustomObject]@{ Remediated = $true; CacheType = @('TestCache') }
-        }
-        Push-CIPPBaselineStandard -Item $script:PushItem
-        Should -Invoke Set-CIPPDBCacheTestCache -Times 3 -Exactly
-        $script:GradeCalls | Should -Be 3
-        Should -Invoke Start-Sleep -Times 1 -Exactly -ParameterFilter { $Seconds -eq 30 }
-        Should -Invoke Write-LogMessage -Times 1 -Exactly -ParameterFilter { $Sev -eq 'Warning' -and $message -like '*still grades*' }
-    }
-
-    It 'scheduled runs are untouched: impact records out, no inline refresh, no verification' {
-        Mock Invoke-CIPPBaselineStandard {
-            if ($GradeOnly) { $script:GradeCalls++; return [PSCustomObject]@{ Compliant = $true } }
-            [PSCustomObject]@{ Remediated = $true; CacheType = @('TestCache') }
-        }
-        $script:PushItem.Mode = 'run'
+    It 'a <Mode> remediation returns impact records with its standard and never refreshes inline' -ForEach @(@{ Mode = 'oneoff' }, @{ Mode = 'run' }) {
+        $script:PushItem.Mode = $Mode
         $Records = @(Push-CIPPBaselineStandard -Item $script:PushItem)
         $Records.Count | Should -Be 1
         $Records[0].CacheType | Should -Be 'TestCache'
+        $Records[0].Standard | Should -Be 'TestStd'
         Should -Invoke Set-CIPPDBCacheTestCache -Times 0 -Exactly
-        $script:GradeCalls | Should -Be 0
+        Should -Invoke Add-CIPPAzDataTableEntity -Times 0 -Exactly
     }
 }
 
@@ -466,5 +514,119 @@ Describe 'Compare-CIPPIntuneObject type tolerance' {
         $Dif = [PSCustomObject]@{ timeWindow = '60' }
         $Diff = @(Compare-CIPPIntuneObject -ReferenceObject $Ref -DifferenceObject $Dif | Where-Object { $_ })
         $Diff.Count | Should -Be 1
+    }
+}
+
+Describe 'Invoke-CIPPBaselineStandard remediation alerting and write failures' {
+    BeforeAll {
+        function Get-CippException { param($Exception) [PSCustomObject]@{ Message = "$($Exception.Exception.Message)"; RawError = 'body' } }
+        function Invoke-CIPPBaselineTestWrite { param($Remediate, $TenantFilter, $Current) }
+
+        # checkBeforeRun:false - the engine writes on EVERY run, compliant or not.
+        $script:WriteAlwaysDefinition = [PSCustomObject]@{
+            name                 = 'WriteAlways'; label = 'Write Always Standard'
+            requiredCapabilities = @(); variables = [PSCustomObject]@{}
+            checkBeforeRun       = $false
+            read                 = [PSCustomObject]@{ cacheType = 'TestCache' }
+            expected             = [PSCustomObject]@{ enabled = $true }
+            remediate            = [PSCustomObject]@{ executor = 'TestWrite' }
+        }
+        $script:WriteAlwaysItem = @{
+            TenantFilter = $script:Tenant; Standard = 'WriteAlways'; BaseName = 'WriteAlways'
+            Variables = [PSCustomObject]@{}; Tiers = @()
+            AlertEnabled = $true; AlertOnRemediate = $true; RemediateEnabled = $true
+        }
+        $script:PriorRow = {
+            param($Status)
+            [PSCustomObject]@{ PartitionKey = $script:Tenant; RowKey = 'WriteAlways'; StandardName = 'WriteAlways'; Status = $Status; LastRun = 1 }
+        }
+    }
+
+    BeforeEach {
+        $script:Persisted = $null
+        Mock Get-CIPPBaselineDefinition { $script:WriteAlwaysDefinition }
+        Mock New-CIPPDbRequest { [PSCustomObject]@{ enabled = $true } }
+        Mock Invoke-CIPPBaselineTestWrite { }
+        Mock Set-CIPPBaselineResult { $script:Persisted = $Result }
+        Mock Add-CIPPBaselineHistoryEvent { }
+        Mock Send-CIPPBaselineAlert { }
+        Mock Remove-CIPPAzDataTableEntity { }
+        Mock Write-LogMessage { }
+    }
+
+    It 'a steady-state write-always standard already Compliant does NOT re-alert every run' {
+        Mock Get-CIPPAzDataTableEntity { @(& $script:PriorRow 'Compliant') }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:WriteAlwaysItem -Mode 'run'
+        Should -Invoke Invoke-CIPPBaselineTestWrite -Times 1 -Exactly
+        $Result.Outcome | Should -Be 'Remediated'
+        $Result.Status | Should -Be 'Compliant'
+        $Result.AlertEvent | Should -BeNullOrEmpty
+        Should -Invoke Send-CIPPBaselineAlert -Times 0 -Exactly
+    }
+
+    It 'an executor that reports Changed=$false records Compliant, not Remediated, and never alerts' {
+        Mock Get-CIPPAzDataTableEntity { @(& $script:PriorRow 'Drift') }
+        Mock Invoke-CIPPBaselineTestWrite { [PSCustomObject]@{ Changed = $false } }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:WriteAlwaysItem -Mode 'run'
+        Should -Invoke Invoke-CIPPBaselineTestWrite -Times 1 -Exactly
+        $Result.Outcome | Should -Be 'Compliant'
+        $Result.Status | Should -Be 'Compliant'
+        $Result.Remediated | Should -Not -Be $true
+        $Result.AlertEvent | Should -BeNullOrEmpty
+        Should -Invoke Send-CIPPBaselineAlert -Times 0 -Exactly
+        Should -Invoke Write-LogMessage -Times 0 -Exactly -ParameterFilter { $message -like 'Successfully changed*' }
+    }
+
+    It 'alerts on the transition INTO remediation - a drifted prior still fires once' {
+        Mock Get-CIPPAzDataTableEntity { @(& $script:PriorRow 'Drift') }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:WriteAlwaysItem -Mode 'run'
+        $Result.AlertEvent | Should -Be 'Remediated'
+        Should -Invoke Send-CIPPBaselineAlert -Times 1 -Exactly
+    }
+
+    It 'an operator-triggered fix does not raise the "fixed automatically" alert' {
+        Mock Get-CIPPAzDataTableEntity { @(& $script:PriorRow 'Drift') }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:WriteAlwaysItem -Mode 'oneoff' -TriggeredBy 'operator@contoso.com' -Force
+        $Result.Outcome | Should -Be 'Remediated'
+        $Result.AlertEvent | Should -BeNullOrEmpty
+        Should -Invoke Send-CIPPBaselineAlert -Times 0 -Exactly
+    }
+
+    It 'alerts on first sight, where there is no prior row at all' {
+        Mock Get-CIPPAzDataTableEntity { @() }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:WriteAlwaysItem -Mode 'run'
+        $Result.AlertEvent | Should -Be 'Remediated'
+        Should -Invoke Send-CIPPBaselineAlert -Times 1 -Exactly
+    }
+
+    It 'a failed write persists Error, not Drift with an empty diff, and never alerts' {
+        Mock Get-CIPPAzDataTableEntity { @(& $script:PriorRow 'Drift') }
+        Mock New-CIPPDbRequest { [PSCustomObject]@{ enabled = $false } }
+        Mock Invoke-CIPPBaselineTestWrite { throw 'Request failed with status code Forbidden' }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:WriteAlwaysItem -Mode 'run'
+        $Result.Outcome | Should -Be 'Error'
+        $Result.Status | Should -Be 'Error'
+        $Result.AlertEvent | Should -BeNullOrEmpty
+        $script:Persisted.Status | Should -Be 'Error'
+        Should -Invoke Send-CIPPBaselineAlert -Times 0 -Exactly
+    }
+
+    It 'a failed write carries the exception detail as LogData so the response body survives' {
+        Mock Get-CIPPAzDataTableEntity { @(& $script:PriorRow 'Drift') }
+        Mock New-CIPPDbRequest { [PSCustomObject]@{ enabled = $false } }
+        Mock Invoke-CIPPBaselineTestWrite { throw 'Request failed with status code Forbidden' }
+        $null = Invoke-CIPPBaselineStandard -Item $script:WriteAlwaysItem -Mode 'run'
+        Should -Invoke Write-LogMessage -Times 1 -Exactly -ParameterFilter {
+            $Sev -eq 'Error' -and $message -like 'Failed to change*' -and $null -ne $LogData
+        }
+    }
+
+    It 'a failed write keeps a pending deny - an operator order outlives the failure' {
+        Mock Get-CIPPAzDataTableEntity { @(& $script:PriorRow 'Denied - Remediate Pending') }
+        Mock New-CIPPDbRequest { [PSCustomObject]@{ enabled = $false } }
+        Mock Invoke-CIPPBaselineTestWrite { throw 'Request failed with status code Forbidden' }
+        $Result = Invoke-CIPPBaselineStandard -Item $script:WriteAlwaysItem -Mode 'run'
+        $Result.Outcome | Should -Be 'Error'
+        $Result.Status | Should -Be 'Denied - Remediate Pending'
     }
 }

@@ -1,10 +1,12 @@
 BeforeAll {
+    . (Join-Path $PSScriptRoot '../../Modules/CIPPCore/Public/ConvertTo-CIPPODataFilterValue.ps1')
     $RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
+    Add-Type -Path (Join-Path $RepoRoot 'Shared/CIPPSharp/bin/CIPPSharp.dll')
 
     function Get-CippTable { param($tablename) @{} }
     function Get-CIPPAzDataTableEntity { param($Filter, $Property) }
     function Add-CIPPAzDataTableEntity { param($Entity, [switch]$Force) }
-    function Remove-CIPPAzDataTableEntity { param($Entity, [switch]$Force) }
+    function Remove-AzDataTableEntity { param($Entity, [switch]$Force) }
     function Write-LogMessage { param($API, $tenant, $message, $sev) }
 
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Add-CIPPDbItem.ps1')
@@ -14,7 +16,7 @@ Describe 'Add-CIPPDbItem authoritative empty collections' {
     BeforeEach {
         Mock Write-LogMessage {}
         Mock Add-CIPPAzDataTableEntity {}
-        Mock Remove-CIPPAzDataTableEntity {}
+        Mock Remove-AzDataTableEntity {}
         Mock Get-CIPPAzDataTableEntity {
             @(
                 [PSCustomObject]@{
@@ -36,7 +38,7 @@ Describe 'Add-CIPPDbItem authoritative empty collections' {
     It 'clears existing rows and writes count zero when ClearOnEmpty is explicit' {
         Add-CIPPDbItem -TenantFilter 'contoso.onmicrosoft.com' -Type 'IntuneIntents' -Data @() -AddCount -ClearOnEmpty
 
-        Should -Invoke Remove-CIPPAzDataTableEntity -Times 1 -ParameterFilter {
+        Should -Invoke Remove-AzDataTableEntity -Times 1 -ParameterFilter {
             $Entity.RowKey -eq 'IntuneIntents-old-policy'
         }
         Should -Invoke Add-CIPPAzDataTableEntity -Times 1 -ParameterFilter {
@@ -47,7 +49,7 @@ Describe 'Add-CIPPDbItem authoritative empty collections' {
     It 'preserves existing rows for an empty collection without ClearOnEmpty' {
         Add-CIPPDbItem -TenantFilter 'contoso.onmicrosoft.com' -Type 'IntuneIntents' -Data @() -AddCount
 
-        Should -Invoke Remove-CIPPAzDataTableEntity -Times 0
+        Should -Invoke Remove-AzDataTableEntity -Times 0
     }
 
     It 'removes recently stale rows from a non-empty authoritative collection' {
@@ -55,7 +57,7 @@ Describe 'Add-CIPPDbItem authoritative empty collections' {
 
         Add-CIPPDbItem -TenantFilter 'contoso.onmicrosoft.com' -Type 'IntuneIntents' -Data @($Policy) -AddCount -ClearOnEmpty
 
-        Should -Invoke Remove-CIPPAzDataTableEntity -Times 1 -ParameterFilter {
+        Should -Invoke Remove-AzDataTableEntity -Times 1 -ParameterFilter {
             $Entity.RowKey -eq 'IntuneIntents-old-policy'
         }
     }
@@ -80,9 +82,46 @@ Describe 'Add-CIPPDbItem authoritative empty collections' {
         $Policy = [PSCustomObject]@{ id = 'new-policy'; displayName = 'New policy' }
         Add-CIPPDbItem -TenantFilter 'contoso.onmicrosoft.com' -Type 'IntuneIntents' -Data @($Policy) -AddCount -ClearOnEmpty
 
-        Should -Invoke Remove-CIPPAzDataTableEntity -Times 1 -Exactly -ParameterFilter {
+        Should -Invoke Remove-AzDataTableEntity -Times 1 -Exactly -ParameterFilter {
             @($Entity).Count -eq 1 -and @($Entity)[0].RowKey -eq 'IntuneIntents-earlier-run'
         }
+    }
+
+    It 'reads raw rows and deletes a split orphan''s parts without touching a live entity''s parts' {
+        # The sweep projects no split markers, so the module returns physical rows and no part
+        # lookups are needed. A split entity's RunId sits on only one of its rows, so its part rows
+        # are grouped under the root key and kept or deleted with it.
+        $script:Flushed = [System.Collections.Generic.List[object]]::new()
+        Mock Add-CIPPAzDataTableEntity { $script:Flushed.AddRange(@($Entity)) }
+        Mock Get-CIPPAzDataTableEntity {
+            $Live = @($script:Flushed | Where-Object { $_.RowKey -ne 'IntuneIntents-Count' })[0]
+            @(
+                [PSCustomObject]@{ PartitionKey = 'contoso.onmicrosoft.com'; RowKey = 'IntuneIntents-old' }
+                [PSCustomObject]@{ PartitionKey = 'contoso.onmicrosoft.com'; RowKey = 'IntuneIntents-old-part1'; RunId = 'earlier-run' }
+                [PSCustomObject]@{ PartitionKey = 'contoso.onmicrosoft.com'; RowKey = 'IntuneIntents-new-policy'; RunId = $Live.RunId }
+                [PSCustomObject]@{ PartitionKey = 'contoso.onmicrosoft.com'; RowKey = 'IntuneIntents-new-policy-part1' }
+                [PSCustomObject]@{ PartitionKey = 'contoso.onmicrosoft.com'; RowKey = 'IntuneIntents-Count' }
+            )
+        }
+
+        Add-CIPPDbItem -TenantFilter 'contoso.onmicrosoft.com' -Type 'IntuneIntents' -Data @(
+            [PSCustomObject]@{ id = 'new-policy' }
+        ) -AddCount
+
+        Should -Invoke Get-CIPPAzDataTableEntity -Times 1 -Exactly -ParameterFilter {
+            $Property -contains 'RunId' -and $Property -notcontains 'OriginalEntityId' -and $Property -notcontains 'PartIndex' -and $Property -notcontains 'PartCount'
+        }
+        Should -Invoke Remove-AzDataTableEntity -Times 1 -Exactly -ParameterFilter {
+            (@($Entity.RowKey) | Sort-Object) -join ',' -eq 'IntuneIntents-old,IntuneIntents-old-part1'
+        }
+    }
+
+    It 'skips the delete when the cleanup query returns nothing' {
+        Mock Get-CIPPAzDataTableEntity {}
+
+        Add-CIPPDbItem -TenantFilter 'contoso.onmicrosoft.com' -Type 'IntuneIntents' -Data @([PSCustomObject]@{ id = 'a' })
+
+        Should -Invoke Remove-AzDataTableEntity -Times 0
     }
 
     It 'stamps every written row with the run id the cleanup keys on' {
@@ -99,5 +138,35 @@ Describe 'Add-CIPPDbItem authoritative empty collections' {
         $DataRows.Count | Should -Be 2
         $DataRows | ForEach-Object { $_.RunId | Should -Not -BeNullOrEmpty }
         ($DataRows.RunId | Sort-Object -Unique).Count | Should -Be 1
+    }
+
+    It 'keeps rows whose ids differ only by case' {
+        $script:Flushed = [System.Collections.Generic.List[object]]::new()
+        Mock Add-CIPPAzDataTableEntity { $script:Flushed.AddRange(@($Entity)) }
+        Mock Get-CIPPAzDataTableEntity { @() }
+
+        Add-CIPPDbItem -TenantFilter 'contoso.onmicrosoft.com' -Type 'ExoPhishSimUrlAllowItems' -Data @(
+            [PSCustomObject]@{ Identity = 'RgAAAAIoYjOZAAAA0'; Value = '203.0.113.10' }
+            [PSCustomObject]@{ Identity = 'RgAAAAIoYjOzAAAA0'; Value = 'c21.example.com' }
+        )
+
+        @($script:Flushed | Where-Object { $_.RowKey -ne 'ExoPhishSimUrlAllowItems-Count' }).Count | Should -Be 2
+    }
+}
+
+Describe 'Add-CIPPDbItem row data' {
+    BeforeEach {
+        Mock Write-LogMessage {}
+        Mock Get-CIPPAzDataTableEntity {}
+        Mock Add-CIPPAzDataTableEntity {}
+    }
+
+    It 'writes only the row''s own fields after its properties were enumerated' {
+        $Policy = '{"id":"p1","settings":{"a":1}}' | ConvertFrom-Json
+        $null = @($Policy.PSObject.Properties); $null = @($Policy.settings.PSObject.Properties)
+
+        Add-CIPPDbItem -TenantFilter 'contoso.onmicrosoft.com' -Type 'Policies' -Data @($Policy)
+
+        Should -Invoke Add-CIPPAzDataTableEntity -Times 1 -ParameterFilter { $Entity[0].Data -ceq '{"id":"p1","settings":{"a":1}}' }
     }
 }

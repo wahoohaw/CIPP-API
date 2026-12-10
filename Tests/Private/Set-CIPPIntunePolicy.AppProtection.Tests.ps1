@@ -9,7 +9,7 @@ BeforeAll {
 
     # Stubs mirror the real signatures so signature drift fails loudly here.
     function New-GraphGETRequest { [CmdletBinding()] param($uri, $tenantid, $AsApp, $ComplexFilter) }
-    function New-GraphPOSTRequest { [CmdletBinding()] param($uri, $tenantid, $type, $body, $AddedHeaders) }
+    function New-GraphPOSTRequest { [CmdletBinding()] param($uri, $tenantid, $type, $body, $AddedHeaders, $ApprovalAssignParams) }
     function Write-LogMessage { [CmdletBinding()] param($message, $tenant, $API, $tenantId, $headers, $user, $sev, $Sev2, $LogData) }
     function Get-CippException { [CmdletBinding()] param($Exception) }
     function Get-CIPPTextReplacement { [CmdletBinding()] param([string]$TenantFilter, $Text, [switch]$EscapeForJson) }
@@ -103,6 +103,71 @@ Describe 'Set-CIPPIntunePolicy -TemplateType AppProtection' {
 
             Should -Invoke New-GraphPOSTRequest -Times 1 -Exactly -ParameterFilter {
                 $uri -eq 'https://graph.microsoft.com/beta/deviceAppManagement/androidManagedAppProtections'
+            }
+        }
+    }
+
+    Context 'a template that carries target apps' {
+        BeforeAll {
+            $script:AppConfigTemplate = [ordered]@{
+                '@odata.type'  = '#microsoft.graph.targetedManagedAppConfiguration'
+                displayName    = 'Outlook - Focused Inbox'
+                appGroupType   = 'selectedPublicApps'
+                customSettings = @(@{ name = 'com.microsoft.outlook.Mail.FocusedInbox'; value = 'false' })
+                apps           = @(@{ id = 'com.microsoft.office.outlook.ios'; version = '-1'; mobileAppIdentifier = @{ '@odata.type' = '#microsoft.graph.iosMobileAppIdentifier'; bundleId = 'com.microsoft.office.outlook' } })
+            } | ConvertTo-Json -Depth 10
+        }
+
+        It 'sets them with targetApps on the policy it <Case>' -ForEach @(
+            @{ Case = 'creates'; Existing = @(); PolicyId = 'new-policy-id' }
+            @{ Case = 'edits'; Existing = @([PSCustomObject]@{ id = 'A_existing'; displayName = 'Outlook - Focused Inbox' }); PolicyId = 'A_existing' }
+        ) {
+            Mock -CommandName New-GraphGETRequest -MockWith { $Existing }
+
+            $null = Set-CIPPIntunePolicy -TemplateType 'AppProtection' -DisplayName 'Outlook - Focused Inbox' `
+                -Description 'desc' -RawJSON $script:AppConfigTemplate -TenantFilter $script:Tenant
+
+            Should -Invoke New-GraphPOSTRequest -Times 1 -Exactly -ParameterFilter { $uri -notlike '*/targetApps' -and ($body | ConvertFrom-Json).PSObject.Properties.Name -notcontains 'apps' }
+            Should -Invoke New-GraphPOSTRequest -Times 1 -Exactly -ParameterFilter {
+                $Sent = $body | ConvertFrom-Json
+                $uri -eq "https://graph.microsoft.com/beta/deviceAppManagement/targetedManagedAppConfigurations/$PolicyId/targetApps" -and
+                $Sent.appGroupType -eq 'selectedPublicApps' -and
+                @($Sent.apps).Count -eq 1 -and
+                $Sent.apps[0].mobileAppIdentifier.bundleId -eq 'com.microsoft.office.outlook' -and
+                @($Sent.apps[0].PSObject.Properties.Name) -join ',' -eq 'mobileAppIdentifier'
+            }
+        }
+    }
+
+    Context 'a Windows template with appActionIfUnableToAuthenticateUser unset' {
+        BeforeAll {
+            $script:WindowsTemplate = [ordered]@{
+                '@odata.context'                    = 'https://graph.microsoft.com/beta/$metadata#deviceAppManagement/windowsManagedAppProtections/$entity'
+                displayName                         = 'Edge for Business'
+                appActionIfUnableToAuthenticateUser = $null
+                minimumRequiredOsVersion            = $null
+            } | ConvertTo-Json
+        }
+
+        It 'leaves the null enum out of an edit, and only the enum' {
+            Mock -CommandName New-GraphGETRequest -MockWith { @([PSCustomObject]@{ id = 'W_existing'; displayName = 'Edge for Business' }) }
+
+            $null = Set-CIPPIntunePolicy -TemplateType 'AppProtection' -DisplayName 'Edge for Business' `
+                -Description 'desc' -RawJSON $script:WindowsTemplate -TenantFilter $script:Tenant
+
+            Should -Invoke New-GraphPOSTRequest -Times 1 -Exactly -ParameterFilter {
+                $Sent = @(($body | ConvertFrom-Json).PSObject.Properties.Name)
+                $type -eq 'PATCH' -and $uri -like '*/windowsManagedAppProtections/W_existing' -and
+                $Sent -notcontains 'appActionIfUnableToAuthenticateUser' -and $Sent -contains 'minimumRequiredOsVersion'
+            }
+        }
+
+        It 'keeps it on create, which accepts it' {
+            $null = Set-CIPPIntunePolicy -TemplateType 'AppProtection' -DisplayName 'Edge for Business' `
+                -Description 'desc' -RawJSON $script:WindowsTemplate -TenantFilter $script:Tenant
+
+            Should -Invoke New-GraphPOSTRequest -Times 1 -Exactly -ParameterFilter {
+                $type -eq 'POST' -and @(($body | ConvertFrom-Json).PSObject.Properties.Name) -contains 'appActionIfUnableToAuthenticateUser'
             }
         }
     }

@@ -5,9 +5,9 @@
 
 BeforeAll {
     $script:RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
-    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines'
+    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public'
 
-    function New-CIPPDbRequest { param($TenantFilter, $Type) }
+    function New-CIPPDbRequest { param($TenantFilter, $Type, $Fields, $Id) }
     function Write-LogMessage { param($API, $tenant, $message, $Sev, $LogData) }
     function Get-CIPPDbItem { param($TenantFilter, $Type, [switch]$CountsOnly) }
     function Get-CippTable { param($tablename) @{ TableName = $tablename } }
@@ -18,18 +18,19 @@ BeforeAll {
     function New-CIPPGroup { param($GroupObject, $TenantFilter, $APIName) }
     function New-GraphPostRequest { param($uri, $tenantid, $type, $body) }
     function New-ExoRequest { param($tenantid, $cmdlet, $cmdParams, $useSystemMailbox, $Select, $Compliance, $AsApp) }
-    function Get-CIPPTextReplacement { param($Text, $TenantFilter) $Text }
+    function Get-CIPPTextReplacement { param($Text, $TenantFilter, [switch]$EscapeForJson) $Text }
     function Test-CIPPStandardLicense { param($StandardName, $TenantFilter, $Preset, [switch]$SkipLog) $true }
     function Set-CIPPQuarantinePolicy { param($identity, $action, $EndUserQuarantinePermissions, $ESNEnabled, $IncludeMessagesFromBlockedSenderAddress, $tenantFilter, $APIName) }
 
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Get-CIPPIntuneCompareExclusions.ps1')
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Compare-CIPPIntuneObject.ps1')
-    . (Join-Path $Baselines 'Get-CIPPBaselineCacheRows.ps1')
-    . (Join-Path $Baselines 'Test-CIPPBaselineCacheCollected.ps1')
+    . (Join-Path $Baselines 'Helpers/Get-CIPPBaselineCommand.ps1')
+    . (Join-Path $Baselines 'Helpers/Get-CIPPBaselineCacheRows.ps1')
+    . (Join-Path $Baselines 'Helpers/Test-CIPPBaselineCacheCollected.ps1')
     foreach ($Hook in @('AssignmentFilterTemplate', 'ReusableSettingsTemplate', 'GroupTemplate', 'ExchangeConnectorTemplate',
             'DeployContactTemplates', 'TenantAllowBlockListTemplate', 'QuarantineTemplate', 'SafeLinksTemplatePolicy')) {
-        . (Join-Path $Baselines "Get-CIPPBaseline${Hook}State.ps1")
-        . (Join-Path $Baselines "Invoke-CIPPBaseline${Hook}.ps1")
+        . (Join-Path $Baselines "PrepareHooks/Get-CIPPBaseline${Hook}State.ps1")
+        . (Join-Path $Baselines "Executors/Invoke-CIPPBaseline${Hook}.ps1")
     }
 
     $script:Tenant = 'contoso.onmicrosoft.com'
@@ -142,16 +143,14 @@ Describe 'Get-CIPPBaselineGroupTemplateState' {
         Mock Get-CIPPDbItem { [PSCustomObject]@{ RowKey = 'Groups-Count'; DataCount = 1 } }
     }
 
-    It 'checks a dynamic distribution template against Exchange, never against Graph groups' {
-        # A DDG lives in Exchange only. Checked against the Groups cache it would read
-        # missing forever and be re-created on every remediation run.
+    It 'does not grade a dynamic distribution template: DDLs are not supported by CIPP' {
+        # A DDG lives in Exchange only and CIPP no longer supports it - EXO canonicalises the
+        # recipient filter (permanent drift) and the executor write throws. The state must return
+        # not-applicable (Current = $null) instead of grading it against any cache.
         Mock Get-CIPPAzDataTableEntity { [PSCustomObject]@{ RowKey = 'tpl-g'; JSON = '{"displayName":"All Sales","groupType":"dynamicDistribution","membershipRules":"Department -eq ''Sales''"}' } }
-        Mock New-CIPPDbRequest {
-            if ($Type -eq 'ExoDynamicDistributionGroup') { @(@{ Name = 'All Sales'; Identity = 'All Sales'; RecipientFilter = "Department -eq 'Sales'" } | ConvertTo-Cached) }
-            else { @() }
-        }
+        Mock New-CIPPDbRequest { @() }
         $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ groupTemplate = 'tpl-g' } }
-        (Get-CIPPBaselineGroupTemplateState -Item $Item -TenantFilter $script:Tenant).Current.deployed | Should -BeTrue
+        (Get-CIPPBaselineGroupTemplateState -Item $Item -TenantFilter $script:Tenant).Current | Should -BeNullOrEmpty
     }
 
     It 'checks every other group type against the Groups cache' {
@@ -163,12 +162,66 @@ Describe 'Get-CIPPBaselineGroupTemplateState' {
         (Get-CIPPBaselineGroupTemplateState -Item $Item -TenantFilter $script:Tenant).Current.deployed | Should -BeTrue
     }
 
+    It 'finds the group from a projected read and hands the executor the full group' {
+        Mock Get-CIPPAzDataTableEntity { [PSCustomObject]@{ RowKey = 'tpl-g'; JSON = '{"displayName":"Sec Group","groupType":"security"}' } }
+        Mock New-CIPPDbRequest {
+            if ($Id) { @(@{ id = 'g1'; displayName = 'Sec Group'; description = 'full row' } | ConvertTo-Cached) } else { @(@{ id = 'g1'; displayName = 'Sec Group' } | ConvertTo-Cached) }
+        }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ groupTemplate = 'tpl-g' } }
+        $Prepared = Get-CIPPBaselineGroupTemplateState -Item $Item -TenantFilter $script:Tenant
+        $Prepared.Current.existingGroup.description | Should -Be 'full row'
+        Should -Invoke New-CIPPDbRequest -Times 1 -Exactly -ParameterFilter { -not $Id -and $Fields -contains 'displayName' }
+        Should -Invoke New-CIPPDbRequest -Times 1 -Exactly -ParameterFilter { $Id -eq 'g1' }
+    }
+
+    It 'matches a %token% name by its resolved value and hands the executor the resolved body' {
+        Mock Get-CIPPAzDataTableEntity { [PSCustomObject]@{ RowKey = 'tpl-g'; JSON = '{"displayName":"%shortname%-Sec","groupType":"security"}' } }
+        Mock Get-CIPPTextReplacement { $Text -replace '%shortname%', 'ctso' }
+        Mock New-CIPPDbRequest { @(@{ id = 'g1'; displayName = 'ctso-Sec' } | ConvertTo-Cached) }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ groupTemplate = 'tpl-g' } }
+        $Prepared = Get-CIPPBaselineGroupTemplateState -Item $Item -TenantFilter $script:Tenant
+        $Prepared.Current.deployed | Should -BeTrue
+        $Prepared.Current.templateBody.displayName | Should -Be 'ctso-Sec'
+    }
+
     It 'reports a missing group as drift' {
         Mock Get-CIPPAzDataTableEntity { [PSCustomObject]@{ RowKey = 'tpl-g'; JSON = '{"displayName":"Sec Group","groupType":"security"}' } }
         Mock New-CIPPDbRequest { @(@{ id = 'g2'; displayName = 'Other' } | ConvertTo-Cached) }
         $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ groupTemplate = 'tpl-g' } }
         $Prepared = Get-CIPPBaselineGroupTemplateState -Item $Item -TenantFilter $script:Tenant
         (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -BeGreaterThan 0
+    }
+
+    # Issue 1252: a bare null Current reached the executor, which did nothing and was recorded as deployed.
+    It 'grades a tenant with no groups at all as drift, not as no data' {
+        Mock Get-CIPPDbItem { [PSCustomObject]@{ RowKey = 'Groups-Count'; DataCount = 0 } }
+        Mock Get-CIPPAzDataTableEntity { [PSCustomObject]@{ RowKey = 'tpl-g'; JSON = '{"displayName":"Sec Group","groupType":"generic"}' } }
+        Mock New-CIPPDbRequest { @() }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ groupTemplate = 'tpl-g' } }
+        $Prepared = Get-CIPPBaselineGroupTemplateState -Item $Item -TenantFilter $script:Tenant
+        $Prepared.Current.deployed | Should -BeFalse
+        $Prepared.Current.templateBody.displayName | Should -Be 'Sec Group'
+    }
+
+    It 'names the reason when the Groups cache was never collected, so the executor does not run' {
+        Mock Get-CIPPDbItem { }
+        Mock Get-CIPPAzDataTableEntity { [PSCustomObject]@{ RowKey = 'tpl-g'; JSON = '{"displayName":"Sec Group","groupType":"generic"}' } }
+        Mock New-CIPPDbRequest { @() }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ groupTemplate = 'tpl-g' } }
+        $Prepared = Get-CIPPBaselineGroupTemplateState -Item $Item -TenantFilter $script:Tenant
+        $Prepared.Current | Should -BeNullOrEmpty
+        $Prepared.NoDataReason | Should -Match 'groups cache'
+        $Prepared.ConfigError | Should -BeNullOrEmpty
+    }
+
+    It 'names the reason when the selected template no longer exists' {
+        Mock Get-CIPPAzDataTableEntity { }
+        Mock New-CIPPDbRequest { @() }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ groupTemplate = [PSCustomObject]@{ label = 'Sec Group'; value = 'tpl-gone' } } }
+        $Prepared = Get-CIPPBaselineGroupTemplateState -Item $Item -TenantFilter $script:Tenant
+        $Prepared.Current | Should -BeNullOrEmpty
+        $Prepared.NoDataReason | Should -Match "'Sec Group' could not be found"
+        $Prepared.ConfigError | Should -BeTrue
     }
 }
 
@@ -334,11 +387,13 @@ Describe 'Get-CIPPBaselineQuarantineTemplateState' {
         (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -BeGreaterThan 0
     }
 
-    It 'never adopts a built-in policy: the all-zeros Guid is excluded' {
+    It 'never adopts or deploys a built-in policy name: Exchange refuses to create or edit one' {
         $BuiltIn = $script:QPolicy.Clone(); $BuiltIn.Guid = '00000000-0000-0000-0000-000000000000'
         Mock New-CIPPDbRequest { @($BuiltIn | ConvertTo-Cached) }
         $Prepared = Get-CIPPBaselineQuarantineTemplateState -Item $script:QItem -TenantFilter $script:Tenant
-        $Prepared.Current.deployed | Should -BeFalse
+        $Prepared.Current | Should -BeNullOrEmpty
+        $Prepared.ConfigError | Should -BeTrue
+        $Prepared.NoDataReason | Should -BeLike '*built-in*custom name*'
     }
 
     It 'maps the release action to exactly one of the two release permissions on the write' {

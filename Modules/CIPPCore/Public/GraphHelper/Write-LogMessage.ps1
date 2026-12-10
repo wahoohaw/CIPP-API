@@ -13,12 +13,14 @@ function Write-LogMessage {
         $sev,
         $LogData = ''
     )
+    if ($sev -eq 'Debug' -and [System.Environment]::GetEnvironmentVariable('DebugMode') -ne $true) {
+        return
+    }
     if ($Headers.'x-ms-client-principal-idp' -eq 'azureStaticWebApps' -or !$Headers.'x-ms-client-principal-idp') {
         $user = $headers.'x-ms-client-principal'
         $username = ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($user)) | ConvertFrom-Json).userDetails
     } elseif ($Headers.'x-ms-client-principal-idp' -eq 'aad') {
-        $Table = Get-CIPPTable -TableName 'ApiClients'
-        $Client = Get-CIPPAzDataTableEntity @Table -Filter "RowKey eq '$($headers.'x-ms-client-principal-name')'"
+        $Client = Get-CippApiClient -AppId $headers.'x-ms-client-principal-name'
         $username = $Client.AppName ?? 'CIPP-API'
         $AppId = $headers.'x-ms-client-principal-name'
     } else {
@@ -41,12 +43,16 @@ function Write-LogMessage {
 
     if (!$tenant) { $tenant = 'None' }
     if (!$username) { $username = 'CIPP' }
-    if ($sev -eq 'Debug' -and $env:DebugMode -ne $true) {
-        return
-    }
-    $TzId = if ($env:CIPP_TIMEZONE) { $env:CIPP_TIMEZONE } else { 'UTC' }
+    $TzId = [System.Environment]::GetEnvironmentVariable('CIPP_TIMEZONE')
+    if (-not $TzId) { $TzId = 'UTC' }
     $LocalNow = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, $TzId)
     $PartitionKey = $LocalNow.ToString('yyyyMMdd')
+    # Inverted-ticks RowKey: the table service returns rows in ascending RowKey order, so
+    # (MaxValue - now) makes a partition read newest-first without scanning it whole. The
+    # suffix keeps concurrent writers from colliding; Invoke-ListLogs derives the day
+    # partition back out of the tick prefix. Rows written before this scheme have GUID
+    # RowKeys and simply sort in arbitrary order within their (historical) partitions.
+    $RowKey = '{0:D19}-{1}' -f ([DateTime]::MaxValue.Ticks - [DateTime]::UtcNow.Ticks), [guid]::NewGuid().ToString('N').Substring(0, 12)
     $TableRow = @{
         'Tenant'       = [string]$tenant
         'API'          = [string]$API
@@ -55,8 +61,8 @@ function Write-LogMessage {
         'Severity'     = [string]$sev
         'sentAsAlert'  = $false
         'PartitionKey' = [string]$PartitionKey
-        'RowKey'       = [string]([guid]::NewGuid()).ToString()
-        'FunctionNode' = [string]$env:WEBSITE_SITE_NAME
+        'RowKey'       = [string]$RowKey
+        'FunctionNode' = [string][System.Environment]::GetEnvironmentVariable('WEBSITE_SITE_NAME')
         'LogData'      = [string]$LogData
     }
     if ($IPAddress) {
@@ -84,6 +90,11 @@ function Write-LogMessage {
     }
     if ($script:CippBaselineRunIdStorage.Value) {
         $TableRow.BaselineRunId = [string]$script:CippBaselineRunIdStorage.Value
+    }
+    # Set by Set-CippBecCaseContext while a BEC check, containment, content search or evidence
+    # export runs, so the evidence package can bundle every log line of a case.
+    if ($script:CippBecCaseIdStorage.Value) {
+        $TableRow.BecCaseId = [string]$script:CippBecCaseIdStorage.Value
     }
 
     $Table.Entity = $TableRow

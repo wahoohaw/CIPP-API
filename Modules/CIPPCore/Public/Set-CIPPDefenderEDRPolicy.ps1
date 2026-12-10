@@ -69,7 +69,7 @@ function Set-CIPPDefenderEDRPolicy {
         }
         if ($TemplateOnly) { return $EDRBodyObj }
         $EDRbody = ConvertTo-Json -Depth 15 -Compress -InputObject $EDRBodyObj
-        Write-Host ($EDRbody)
+        Write-Information ($EDRbody)
         $CheckExistingEDR = New-GraphGETRequest -uri 'https://graph.microsoft.com/beta/deviceManagement/configurationPolicies' -tenantid $TenantFilter | Where-Object -Property Name -EQ 'EDR Configuration'
         if ($CheckExistingEDR) {
             "$($TenantFilter): EDR Policy already exists. Skipping"
@@ -80,7 +80,9 @@ function Set-CIPPDefenderEDRPolicy {
                 $null = New-GraphPOSTRequest -uri "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies('$($EDRRequest.id)')/assign" -tenantid $TenantFilter -type POST -body $AssignBody
                 Write-LogMessage -headers $Headers -API $APIName -tenant $TenantFilter -message "Assigned EDR policy $($DisplayName) to $($EDR.AssignTo)" -Sev 'Info'
             }
-            "$($TenantFilter): Successfully added EDR Settings"
+            $Result = "$($TenantFilter): Successfully added EDR Settings"
+            Write-LogMessage -headers $Headers -API $APIName -tenant $TenantFilter -message $Result -Sev 'Info'
+            $Result
         }
     }
 }

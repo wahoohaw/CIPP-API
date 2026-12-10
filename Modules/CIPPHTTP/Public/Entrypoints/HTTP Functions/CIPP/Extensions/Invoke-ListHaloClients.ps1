@@ -27,11 +27,11 @@ Function Invoke-ListHaloClients {
                 value = $_.id
             }
         }
-        Write-Host "Found $($HaloClients.Count) Halo Clients"
+        Write-Information "Found $($HaloClients.Count) Halo Clients"
         $StatusCode = [HttpStatusCode]::OK
     } catch {
         $ErrorMessage = Get-NormalizedError -Message $_.Exception.Message
-        $StatusCode = [HttpStatusCode]::Forbidden
+        $StatusCode = [HttpStatusCode]::InternalServerError
         $HaloClients = $ErrorMessage
     }
 

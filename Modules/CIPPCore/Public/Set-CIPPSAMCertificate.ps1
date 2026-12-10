@@ -40,8 +40,13 @@ function Set-CIPPSAMCertificate {
     if ($env:AzureWebJobsStorage -eq 'UseDevelopmentStorage=true' -or $env:NonLocalHostAzurite -eq 'true') {
         $Table = Get-CIPPTable -tablename 'DevSecrets'
         $Secret = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'Secret' and RowKey eq 'Secret'"
+        # A certificate-only First Setup registers the certificate before the Secret row exists; create it.
         if (!$Secret) {
-            throw 'DevSecrets table row not found. Cannot store SAM certificate in dev mode.'
+            $Secret = [PSCustomObject]@{ PartitionKey = 'Secret'; RowKey = 'Secret' }
+        }
+        # Preserve the prior current as Previous so local rotation can keep current+previous on Entra.
+        if ($Secret.$Name) {
+            $Secret | Add-Member -MemberType NoteProperty -Name "${Name}Previous" -Value $Secret.$Name -Force
         }
         $Secret | Add-Member -MemberType NoteProperty -Name $Name -Value $PfxBase64 -Force
         Add-AzDataTableEntity @Table -Entity $Secret -Force
@@ -98,7 +103,7 @@ function Set-CIPPSAMCertificate {
             # A 409 on the secret PUT means the name is backed by a Key Vault certificate but we can
             # no longer import one - certificate permissions were revoked after operating in
             # certificate mode. Manual intervention required; the previous certificate remains valid.
-            Write-LogMessage -API 'SAMCertificate' -message "Failed to store SAM certificate '$Name' in vault '$VaultName'. If certificate permissions were removed from the Key Vault access policy after the certificate was stored via the certificates API, restore them (get, list, import, update, delete). See Log Data for details." -sev 'CRITICAL' -LogData (Get-CippException -Exception $_)
+            Write-LogMessage -API 'SAMCertificate' -message "Failed to store SAM certificate '$Name' in vault '$VaultName'. If certificate permissions were removed from the Key Vault access policy after the certificate was stored via the certificates API, restore them (get, list, import, update, delete). See Log Data for details." -sev 'Critical' -LogData (Get-CippException -Exception $_)
             throw
         }
         Update-CIPPSAMCertificateEnvCache -Name $Name -PfxBase64 $PfxBase64

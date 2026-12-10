@@ -31,7 +31,7 @@ function Push-ExecJITAdminListAllTenants {
                 $BulkRequests.Add(@{
                         id     = $User.id
                         method = 'GET'
-                        url    = "users/$($User.id)/memberOf/microsoft.graph.directoryRole/?`$select=id,displayName"
+                        url    = "users/$($User.id)/memberOf/microsoft.graph.directoryRole/?`$select=id,displayName,roleTemplateId"
                     })
             }
             # Ensure $BulkRequests is not empty or null before making the bulk request
@@ -45,7 +45,7 @@ function Push-ExecJITAdminListAllTenants {
                     if ($RoleResults) {
                         $userRoleResult = $RoleResults | Where-Object -Property id -EQ $currentUser.id
                         if ($userRoleResult -and $userRoleResult.body -and $userRoleResult.body.value) {
-                            $MemberOf = $userRoleResult.body.value | Select-Object displayName, id
+                            $MemberOf = $userRoleResult.body.value | Select-Object displayName, id, roleTemplateId
                         }
                     }
 
@@ -61,13 +61,14 @@ function Push-ExecJITAdminListAllTenants {
                         jitAdminEnabled    = $jitAdminEnabled
                         jitAdminExpiration = $jitAdminExpiration
                         memberOf           = ($MemberOf | ConvertTo-Json -Depth 5 -Compress)
+                        roleTemplateIds    = @($MemberOf.roleTemplateId | Where-Object { $_ })
                     }
                 }
 
                 # Add to Azure Table
                 foreach ($result in $Results) {
                     $GUID = (New-Guid).Guid
-                    Write-Host ($result | ConvertTo-Json -Depth 10 -Compress)
+                    Write-Information ($result | ConvertTo-Json -Depth 10 -Compress)
                     $GraphRequest = @{
                         JITAdminUser = [string]($result | ConvertTo-Json -Depth 10 -Compress)
                         RowKey       = [string]$GUID
@@ -80,10 +81,10 @@ function Push-ExecJITAdminListAllTenants {
                 }
             } else {
                 # No users with JIT Admin attributes found, or no users at all
-                Write-Host "No JIT Admin users or no users found to process for tenant $DomainName."
+                Write-Information "No JIT Admin users or no users found to process for tenant $DomainName."
             }
         } else {
-            Write-Host "No users found for tenant $DomainName."
+            Write-Information "No users found for tenant $DomainName."
         }
 
     } catch {

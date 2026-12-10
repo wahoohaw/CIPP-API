@@ -1,7 +1,7 @@
 function Invoke-ListMailQuarantine {
     <#
     .FUNCTIONALITY
-        Entrypoint
+        Entrypoint,TenantGroup
     .ROLE
         Exchange.SpamFilter.Read
     .DESCRIPTION
@@ -99,12 +99,11 @@ function Invoke-ListMailQuarantine {
         $StatusCode = [HttpStatusCode]::OK
     } catch {
         $ErrorMessage = Get-NormalizedError -Message $_.Exception.Message
-        $StatusCode = [HttpStatusCode]::Forbidden
-        $GraphRequest = $ErrorMessage
+        $StatusCode = [HttpStatusCode]::InternalServerError
+        $body = [PSCustomObject]@{ Results = $ErrorMessage }
     }
 
     if (!$body) {
-        $StatusCode = [HttpStatusCode]::OK
         $body = [PSCustomObject]@{
             Results  = @($GraphRequest | Where-Object -Property Identity -NE $null | Sort-Object -Property ReceivedTime -Descending )
             Metadata = $Metadata

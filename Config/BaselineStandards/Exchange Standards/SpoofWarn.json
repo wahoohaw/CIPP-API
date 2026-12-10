@@ -15,7 +15,6 @@
   "appliesToTest": [
     "CISAMSEXO71",
     "CIS_6_2_3",
-    "ORCA111",
     "ORCA240"
   ],
   "recommendedBy": [
@@ -26,6 +25,7 @@
     "EXCHANGE_S_STANDARD",
     "EXCHANGE_S_ENTERPRISE",
     "EXCHANGE_S_STANDARD_GOV",
+    "EXCHANGE_S_DESKLESS",
     "EXCHANGE_S_ENTERPRISE_GOV",
     "EXCHANGE_LITE"
   ],
@@ -47,12 +47,10 @@
       "default": []
     }
   },
-  "expected": {
-    "Enabled": "%externalWarningEnabled%"
-  },
   "read": {
     "cacheType": "ExoExternalInOutlook"
   },
+  "prepare": "Get-CIPPBaselineSpoofWarnState",
   "remediate": {
     "executor": "ExoRequest",
     "cmdlets": [

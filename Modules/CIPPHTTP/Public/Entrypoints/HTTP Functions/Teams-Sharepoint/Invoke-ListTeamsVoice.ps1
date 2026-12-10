@@ -1,7 +1,7 @@
 function Invoke-ListTeamsVoice {
     <#
     .FUNCTIONALITY
-        Entrypoint
+        Entrypoint,TenantGroup
     .ROLE
         Teams.Voice.Read
     .DESCRIPTION
@@ -16,6 +16,16 @@ function Invoke-ListTeamsVoice {
     try {
         if ($TenantFilter -eq 'AllTenants' -or $UseReportDB) {
             try {
+                # Return one page per request as { Results, Metadata } with a continuation token in Metadata.nextLink.
+                if ($Request.Query.manualPagination -eq $true) {
+                    # Cached rows per page, clamped between 250 and 10000. Defaults to 5000. Pages hold whole tenants.
+                    $PageSize = $Request.Query.PageSize -as [int]
+                    return ([HttpResponseContext]@{
+                            StatusCode = [HttpStatusCode]::OK
+                            # Continuation token from the previous page's Metadata.nextLink; opaque to callers.
+                            Body       = Get-CIPPReportPage -TenantFilter $TenantFilter -Type 'TeamsVoice' -PageSize $PageSize -ContinuationToken $Request.Query.nextLink -Report { param($Tenant) Get-CIPPTeamsVoiceReport -TenantFilter $Tenant -ErrorAction Stop }
+                        })
+                }
                 $GraphRequest = Get-CIPPTeamsVoiceReport -TenantFilter $TenantFilter -ErrorAction Stop
                 $StatusCode = [HttpStatusCode]::OK
             } catch {
@@ -34,7 +44,7 @@ function Invoke-ListTeamsVoice {
         $LocationLookup = Get-CippTeamsLocationLookup -TenantFilter $TenantFilter
         $Skip = 0
         $GraphRequest = do {
-            Write-Host "Getting page $Skip"
+            Write-Information "Getting page $Skip"
             $Results = New-TeamsRequestV2 -TenantFilter $TenantFilter -Path "Skype.TelephoneNumberMgmt/Tenants/$TenantId/telephone-numbers" `
                 -QueryParameters @{ skip = $Skip; locale = 'en-US'; top = 999 } `
                 -AdditionalHeaders @{ 'x-ms-tnm-applicationid' = '045268c0-445e-4ac1-9157-d58f67b167d9' }
@@ -57,11 +67,11 @@ function Invoke-ListTeamsVoice {
         $StatusCode = [HttpStatusCode]::OK
     } catch {
         $ErrorMessage = Get-NormalizedError -Message $_.Exception.Message
-        $StatusCode = [HttpStatusCode]::Forbidden
+        $StatusCode = [HttpStatusCode]::InternalServerError
         $GraphRequest = $ErrorMessage
     }
-    Write-Host "Graph request is: $($GraphRequest)"
-    Write-Host 'Returning the response'
+    Write-Information "Graph request is: $($GraphRequest)"
+    Write-Information 'Returning the response'
     return ([HttpResponseContext]@{
             StatusCode = $StatusCode
             Body       = @($GraphRequest | Where-Object { $_.TelephoneNumber })

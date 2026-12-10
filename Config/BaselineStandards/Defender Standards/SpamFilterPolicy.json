@@ -12,7 +12,9 @@
     "mdo_highconfidencephishaction",
     "mdo_quarantineretentionperiod",
     "mdo_zapspam",
-    "mdo_zapphish"
+    "mdo_zapphish",
+    "CMMC (SI.L2-3.14.6)",
+    "NIST SP 800-171 (3.14.6)"
   ],
   "impact": "Low Impact",
   "helpText": "This creates a Spam filter policy. When the adopted policy is the built-in \"Default\", Exchange owns its scoping and no rule is graded or written.",
@@ -31,6 +33,7 @@
     "EXCHANGE_S_STANDARD",
     "EXCHANGE_S_ENTERPRISE",
     "EXCHANGE_S_STANDARD_GOV",
+    "EXCHANGE_S_DESKLESS",
     "EXCHANGE_S_ENTERPRISE_GOV",
     "EXCHANGE_LITE"
   ],
@@ -82,6 +85,7 @@
     },
     "SpamQuarantineTag": {
       "type": "select",
+      "creatable": true,
       "multiple": false,
       "label": "Spam quarantine tag",
       "required": true,
@@ -140,6 +144,7 @@
     },
     "HighConfidenceSpamQuarantineTag": {
       "type": "select",
+      "creatable": true,
       "multiple": false,
       "label": "High confidence spam quarantine tag",
       "required": true,
@@ -198,6 +203,7 @@
     },
     "BulkQuarantineTag": {
       "type": "select",
+      "creatable": true,
       "multiple": false,
       "label": "Bulk quarantine tag",
       "required": true,
@@ -256,6 +262,7 @@
     },
     "PhishQuarantineTag": {
       "type": "select",
+      "creatable": true,
       "multiple": false,
       "label": "Phish quarantine tag",
       "required": true,
@@ -277,6 +284,7 @@
     },
     "HighConfidencePhishQuarantineTag": {
       "type": "select",
+      "creatable": true,
       "multiple": false,
       "label": "High confidence phish quarantine tag",
       "required": true,
@@ -301,6 +309,26 @@
       "label": "Bulk threshold",
       "required": true,
       "default": 7
+    },
+    "BulkMovesEnabled": {
+      "type": "select",
+      "multiple": false,
+      "label": "Bulk moves enabled (deliver bulk mail below the threshold to the Promotions folder - Preview)",
+      "options": [
+        {
+          "label": "Do not configure",
+          "value": ""
+        },
+        {
+          "label": "On",
+          "value": "On"
+        },
+        {
+          "label": "Off",
+          "value": "Off"
+        }
+      ],
+      "default": ""
     },
     "IncreaseScoreWithImageLinks": {
       "type": "switch",

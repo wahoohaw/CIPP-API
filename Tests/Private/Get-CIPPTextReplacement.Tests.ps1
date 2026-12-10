@@ -18,8 +18,13 @@ BeforeAll {
     function Get-CIPPAzDataTableEntity { param($Filter) }
     function Get-Tenants { param($TenantFilter, [switch]$IncludeErrors) }
     function Get-CIPPSchemaExtensions { }
+    function New-CIPPDbRequest { param($TenantFilter, $Type, $Fields) }
+    function Get-CIPPTenantGroupVariables { param($CustomerId) $script:GroupVariables }
+    function Write-LogMessage { param($API, $tenant, $message, $sev) }
 
     . $FunctionPath
+    . (Join-Path $BackendRoot 'Modules/CIPPCore/Public/TenantGroups/Merge-CIPPListVariableValue.ps1')
+    . (Join-Path $BackendRoot 'Modules/CIPPCore/Public/Tools/Convert-AzureAdObjectIdToSid.ps1')
 
     # A CippReplacemap row. Omitting -VariableType produces a row shaped like the ones that existed
     # before typing, which is what the backwards compatibility tests need.
@@ -41,6 +46,13 @@ BeforeAll {
         try { $null = $Text | ConvertFrom-Json -ErrorAction Stop; return $true } catch { return $false }
     }
 
+    # Tenant rows come back under the first tenant partition the query names, as the table would return them.
+    function Get-MockVariableRows {
+        param($Filter)
+        $Partition = @([regex]::Matches($Filter, "PartitionKey eq '([^']+)'").ForEach({ $_.Groups[1].Value }).Where({ $_ -ne 'AllTenants' }))[0]
+        @($script:GlobalRows) + @(if ($Partition) { $script:TenantRows | ForEach-Object { $_ | Add-Member -NotePropertyName PartitionKey -NotePropertyValue $Partition -Force -PassThru } })
+    }
+
     # A row written before the Value column existed, or one saved empty.
     function New-ValuelessRow {
         param([Parameter(Mandatory = $true)][string]$Name)
@@ -52,6 +64,8 @@ Describe 'Get-CIPPTextReplacement' {
     BeforeEach {
         $script:GlobalRows = @()
         $script:TenantRows = @()
+        $script:GroupVariables = @{}
+        $script:CIPPVariableMemo = $null
 
         Mock -CommandName Get-CIPPTable -MockWith { @{} }
         Mock -CommandName Get-Tenants -MockWith {
@@ -62,10 +76,10 @@ Describe 'Get-CIPPTextReplacement' {
                 displayName       = 'Contoso Ltd'
             }
         }
+        # One query returns every partition; the function splits global from tenant rows by PartitionKey.
         Mock -CommandName Get-CIPPAzDataTableEntity -MockWith {
             param($Filter)
-            if ($Filter -match "PartitionKey eq 'AllTenants'") { return $script:GlobalRows }
-            return $script:TenantRows
+            Get-MockVariableRows -Filter $Filter
         }
     }
 
@@ -137,6 +151,143 @@ Describe 'Get-CIPPTextReplacement' {
 
             Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":"%single%"}' -EscapeForJson |
                 Should -Be '{"v":{"a":1}}'
+        }
+    }
+
+    Context 'existing types used as an array element are not spliced' {
+        BeforeEach {
+            $script:GlobalRows = @(
+                New-VariableRow -Name 'jsonlist' -Value '["Site A","Site B"]' -VariableType 'json'
+                New-VariableRow -Name 'jsonempty' -Value '[]' -VariableType 'json'
+                New-VariableRow -Name 'commalist' -Value 'Site A, Site B'
+                New-VariableRow -Name 'count' -Value '5' -VariableType 'integer'
+                New-VariableRow -Name 'unknowntype' -Value 'Site A' -VariableType 'somethingelse'
+            )
+        }
+
+        It 'nests a json array that fills an array element' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":["%jsonlist%"]}' -EscapeForJson |
+                Should -Be '{"v":[["Site A","Site B"]]}'
+        }
+
+        It 'nests an empty json array that fills an array element' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":["x", "%jsonempty%"]}' -EscapeForJson |
+                Should -Be '{"v":["x", []]}'
+        }
+
+        It 'keeps a comma separated string as one element' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":["%commalist%"]}' -EscapeForJson |
+                Should -Be '{"v":["Site A, Site B"]}'
+        }
+
+        It 'writes an integer array element as a number' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":[1,"%count%"]}' -EscapeForJson |
+                Should -Be '{"v":[1,5]}'
+        }
+
+        It 'escapes a json variable embedded in a longer string' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":"sites: %jsonlist%"}' -EscapeForJson |
+                Should -Be '{"v":"sites: [\"Site A\",\"Site B\"]"}'
+        }
+
+        It 'treats an unrecognised type as a string' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":["%unknowntype%"],"w":"%unknowntype%"}' -EscapeForJson |
+                Should -Be '{"v":["Site A"],"w":"Site A"}'
+        }
+    }
+
+    Context 'a list variable expands to multiple values' {
+        BeforeEach {
+            $script:GlobalRows = @(
+                New-VariableRow -Name 'sites' -Value '["Site A","Site \"B\""]' -VariableType 'list'
+                New-VariableRow -Name 'none' -Value '[]' -VariableType 'list'
+                New-VariableRow -Name 'broken' -Value 'Site A, Site B' -VariableType 'list'
+            )
+        }
+
+        It 'splices its items into the array it is an element of' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":["x", "%sites%", "y"]}' -EscapeForJson |
+                Should -Be '{"v":["x", "Site A","Site \"B\"", "y"]}'
+        }
+
+        It 'writes the array when it fills the whole value' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":"%sites%"}' -EscapeForJson |
+                Should -Be '{"v":["Site A","Site \"B\""]}'
+        }
+
+        It 'removes the element when the list is empty, wherever it sits' {
+            $Cases = [ordered]@{
+                '{"v":["%none%"]}'           = '{"v":[]}'
+                '{"v":[ "%none%", "y"]}'     = '{"v":[ "y"]}'
+                '{"v":["x", "%none%", "y"]}' = '{"v":["x", "y"]}'
+                '{"v":["x","%none%"]}'       = '{"v":["x"]}'
+                '{"v":"%none%"}'             = '{"v":[]}'
+            }
+            foreach ($Case in $Cases.GetEnumerator()) {
+                Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text $Case.Key -EscapeForJson | Should -Be $Case.Value
+            }
+        }
+
+        It 'comma-joins its items inside a longer string' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":"sites: %sites%"}' -EscapeForJson |
+                Should -Be '{"v":"sites: Site A, Site \"B\""}'
+        }
+
+        It 'writes the array into an array entry object rather than repeating it' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":[{"value":"%sites%"}]}' -EscapeForJson |
+                Should -Be '{"v":[{"value":["Site A","Site \"B\""]}]}'
+        }
+
+        It 'falls back to a string when the value is not a JSON array' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":["%broken%"]}' -EscapeForJson |
+                Should -Be '{"v":["Site A, Site B"]}'
+        }
+    }
+
+    Context 'a collection variable repeats the array entry holding it' {
+        BeforeEach {
+            $script:GlobalRows = @(
+                New-VariableRow -Name 'tenants' -Value '["Site A","Site \"B\""]' -VariableType 'collection'
+                New-VariableRow -Name 'none' -Value '[]' -VariableType 'collection'
+            )
+        }
+
+        It 'repeats a settings catalog collection entry once per item' {
+            $Item = '{"@odata.type":"#microsoft.graph.deviceManagementConfigurationStringSettingValue","settingValueTemplateReference":null,"value":"%TENANTS%"}'
+            $Fixed = $Item.Replace('%TENANTS%', 'fixed')
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text ('{{"simpleSettingCollectionValue": [ {0}, {1} ]}}' -f $Fixed, $Item) -EscapeForJson |
+                Should -Be ('{{"simpleSettingCollectionValue": [ {0}, {1},{2} ]}}' -f $Fixed, $Item.Replace('"%TENANTS%"', '"Site A"'), $Item.Replace('"%TENANTS%"', '"Site \"B\""'))
+        }
+
+        It 'fills every property of the entry that holds it' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"values":[{"name":"%tenants%","value":"%tenants%"}]}' -EscapeForJson |
+                Should -Be '{"values":[{"name":"Site A","value":"Site A"},{"name":"Site \"B\"","value":"Site \"B\""}]}'
+        }
+
+        It 'removes the entry when the list is empty' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":[{"value":"x"}, {"value":"%none%"}]}' -EscapeForJson |
+                Should -Be '{"v":[{"value":"x"}]}'
+        }
+
+        It 'behaves as a list everywhere else' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"a":["x", "%tenants%"],"b":"%tenants%","c":"sites: %tenants%"}' -EscapeForJson |
+                Should -Be '{"a":["x", "Site A","Site \"B\""],"b":["Site A","Site \"B\""],"c":"sites: Site A, Site \"B\""}'
+        }
+    }
+
+    Context 'an unsaved preview variable' {
+        It 'resolves for this call only, over the stored value' {
+            $script:GlobalRows = @(New-VariableRow -Name 'site' -Value 'Stored')
+            $Preview = @{ Name = 'site'; Value = 'Unsaved'; VariableType = 'string' }
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%site%' -PreviewVariable $Preview | Should -Be 'Unsaved'
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%site%' | Should -Be 'Stored'
+        }
+
+        It 'leaves tenant tokens as typed without a tenant' {
+            $Preview = @{ Name = 'site'; Value = '%tenantid%'; VariableType = 'string' }
+            Get-CIPPTextReplacement -TenantFilter '' -Text '%site%' -PreviewVariable $Preview | Should -Be '%tenantid%'
+            Should -Invoke Get-Tenants -Times 0
         }
     }
 
@@ -212,9 +363,119 @@ Describe 'Get-CIPPTextReplacement' {
                 Should -Be '{"v":900}'
         }
 
+        It 'lets a tenant group variable override a global one' {
+            $script:GlobalRows = @(New-VariableRow -Name 'onedrive' -Value 'block')
+            $script:GroupVariables = @{ onedrive = @{ Value = 'allow'; VariableType = 'string'; Groups = @('Allow OneDrive'); Conflict = $false } }
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%onedrive%' | Should -Be 'allow'
+        }
+
+        It 'lets a tenant variable override a tenant group one' {
+            $script:GroupVariables = @{ onedrive = @{ Value = 'allow'; VariableType = 'string'; Groups = @('Allow OneDrive'); Conflict = $false } }
+            $script:TenantRows = @(New-VariableRow -Name 'onedrive' -Value 'tenant')
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%onedrive%' | Should -Be 'tenant'
+        }
+
+        It 'adds a joining tenant group and tenant list to the inherited list, without duplicates' {
+            $script:GlobalRows = @(New-VariableRow -Name 'ranges' -Value '["10.0.0.0/8","192.168.0.0/16"]' -VariableType 'list')
+            $script:GroupVariables = @{ ranges = @{ Value = '["172.16.0.0/12"]'; VariableType = 'list'; JoinInherited = $true; Groups = @('Branches'); Conflict = $false } }
+            $Row = New-VariableRow -Name 'ranges' -Value '["10.0.0.0/8","203.0.113.0/24"]' -VariableType 'list'
+            $Row | Add-Member -NotePropertyName 'JoinInherited' -NotePropertyValue $true
+            $script:TenantRows = @($Row)
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":"%ranges%"}' -EscapeForJson |
+                Should -Be '{"v":["10.0.0.0/8","192.168.0.0/16","172.16.0.0/12","203.0.113.0/24"]}'
+        }
+
+        It 'replaces the inherited list when the variable does not join' {
+            $script:GlobalRows = @(New-VariableRow -Name 'ranges' -Value '["10.0.0.0/8"]' -VariableType 'list')
+            $script:TenantRows = @(New-VariableRow -Name 'ranges' -Value '["203.0.113.0/24"]' -VariableType 'list')
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":"%ranges%"}' -EscapeForJson |
+                Should -Be '{"v":["203.0.113.0/24"]}'
+        }
+
+        It 'replaces an inherited value that is not a list even when joining' {
+            $script:GlobalRows = @(New-VariableRow -Name 'ranges' -Value '10.0.0.0/8')
+            $Row = New-VariableRow -Name 'ranges' -Value '["203.0.113.0/24"]' -VariableType 'list'
+            $Row | Add-Member -NotePropertyName 'JoinInherited' -NotePropertyValue $true
+            $script:TenantRows = @($Row)
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":"%ranges%"}' -EscapeForJson |
+                Should -Be '{"v":["203.0.113.0/24"]}'
+        }
+
+        It 'previews a joining tenant list over the inherited value, not its own saved one' {
+            $script:GlobalRows = @(New-VariableRow -Name 'ranges' -Value '["10.0.0.0/8"]' -VariableType 'list')
+            $Row = New-VariableRow -Name 'ranges' -Value '["198.51.100.0/24"]' -VariableType 'list'
+            $Row | Add-Member -NotePropertyName 'JoinInherited' -NotePropertyValue $true
+            $script:TenantRows = @($Row)
+            $Preview = @{ Name = 'ranges'; Value = '["203.0.113.0/24"]'; VariableType = 'list'; JoinInherited = $true }
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"v":"%ranges%"}' -EscapeForJson -PreviewVariable $Preview |
+                Should -Be '{"v":["10.0.0.0/8","203.0.113.0/24"]}'
+        }
+
+        It 'keeps the global value and warns when tenant groups disagree' {
+            Mock -CommandName Write-LogMessage
+            $script:GlobalRows = @(New-VariableRow -Name 'aiblock' -Value 'global')
+            $script:GroupVariables = @{ aiblock = @{ Value = 'a'; VariableType = 'string'; Groups = @('One', 'Two'); Conflict = $true } }
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%aiblock%' | Should -Be 'global'
+            Should -Invoke Write-LogMessage -Times 1 -Exactly -ParameterFilter { $message -match '%aiblock%.*One, Two' }
+        }
+
+        It 'does not warn about a conflict the tenant has overridden or the text does not use' {
+            Mock -CommandName Write-LogMessage
+            $script:GroupVariables = @{
+                aiblock = @{ Value = 'a'; VariableType = 'string'; Groups = @('One', 'Two'); Conflict = $true }
+                unused  = @{ Value = 'a'; VariableType = 'string'; Groups = @('One', 'Two'); Conflict = $true }
+            }
+            $script:TenantRows = @(New-VariableRow -Name 'aiblock' -Value 'tenant')
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%aiblock%' | Should -Be 'tenant'
+            Should -Invoke Write-LogMessage -Times 0 -Exactly
+        }
+
+        It 'reads the variables once per tenant for repeated substitutions' {
+            Mock -CommandName Get-CIPPTenantGroupVariables -MockWith { @{} }
+            $script:GlobalRows = @(New-VariableRow -Name 'site' -Value 'HQ')
+
+            1..3 | ForEach-Object { Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%site%' | Should -Be 'HQ' }
+
+            Should -Invoke Get-CIPPAzDataTableEntity -Times 1 -Exactly
+            Should -Invoke Get-CIPPTenantGroupVariables -Times 1 -Exactly
+        }
+
+        It 'reads a changed variable once the memo expires' {
+            Mock -CommandName Get-CIPPTenantGroupVariables -MockWith { @{} }
+            $script:GlobalRows = @(New-VariableRow -Name 'site' -Value 'HQ')
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%site%' | Should -Be 'HQ'
+
+            $script:GlobalRows = @(New-VariableRow -Name 'site' -Value 'Branch')
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%site%' | Should -Be 'HQ'
+            $script:CIPPVariableMemo.Expires = [datetime]::UtcNow.AddSeconds(-1)
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%site%' | Should -Be 'Branch'
+        }
+
+        It 'keeps each tenant to its own variables' {
+            $script:TenantRows = @(New-VariableRow -Name 'site' -Value 'Contoso HQ')
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%site%' | Should -Be 'Contoso HQ'
+
+            Mock -CommandName Get-Tenants -MockWith { [pscustomobject]@{ customerId = '22222222-2222-2222-2222-222222222222'; defaultDomainName = 'fabrikam.onmicrosoft.com' } }
+            $script:TenantRows = @(New-VariableRow -Name 'site' -Value 'Fabrikam HQ')
+            Get-CIPPTextReplacement -TenantFilter 'fabrikam.onmicrosoft.com' -Text '%site%' | Should -Be 'Fabrikam HQ'
+        }
+
         It 'still replaces reserved variables' {
             Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text 'Welcome to %tenantname% (%tenantid%)' |
                 Should -Be 'Welcome to Contoso Ltd (11111111-1111-1111-1111-111111111111)'
+        }
+
+        It 'resolves the initial domain prefix without its onmicrosoft suffix' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text 'mail+%initialdomainprefix%@example.com (%initialdomain%)' |
+                Should -Be 'mail+contoso@example.com (contoso.onmicrosoft.com)'
         }
 
         It 'returns non-string input untouched' {
@@ -421,8 +682,7 @@ Describe 'Get-CIPPTextReplacement' {
             Mock -CommandName Get-CIPPAzDataTableEntity -MockWith {
                 param($Filter)
                 if ($Filter -match 'InstanceProperties') { return $script:ConfigRow }
-                if ($Filter -match "PartitionKey eq 'AllTenants'") { return $script:GlobalRows }
-                return $script:TenantRows
+                Get-MockVariableRows -Filter $Filter
             }
             Mock -CommandName Get-CIPPSchemaExtensions -MockWith {
                 @(
@@ -533,10 +793,8 @@ Describe 'Get-CIPPTextReplacement' {
             # Rows written before the customerId convention are keyed on the domain name.
             Mock -CommandName Get-CIPPAzDataTableEntity -MockWith {
                 param($Filter)
-                if ($Filter -match "PartitionKey eq 'AllTenants'") { return @() }
-                if ($Filter -match "PartitionKey eq '11111111") { return @() }
                 if ($Filter -match "PartitionKey eq 'contoso.onmicrosoft.com'") {
-                    return @([pscustomobject]@{ RowKey = 'sitecode'; Value = 'LEGACY01' })
+                    return @([pscustomobject]@{ PartitionKey = 'contoso.onmicrosoft.com'; RowKey = 'sitecode'; Value = 'LEGACY01' })
                 }
                 return @()
             }
@@ -643,6 +901,42 @@ Describe 'Get-CIPPTextReplacement' {
         }
     }
 
+    Context 'nested custom variables' {
+        It 'resolves a variable that references another, whatever order they enumerate in' {
+            # Six pairs: one pass in hashtable order leaves some inner token unresolved almost every run.
+            $script:GlobalRows = @(foreach ($N in 1..6) {
+                    New-VariableRow -Name "outer$N" -Value "%inner$N%-$N"
+                    New-VariableRow -Name "inner$N" -Value "in$N"
+                })
+            $Text = (1..6 | ForEach-Object { "%outer$_%" }) -join ','
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text $Text |
+                Should -Be ((1..6 | ForEach-Object { "in$_-$_" }) -join ',')
+        }
+
+        It 'resolves a built-in token inside a custom variable' {
+            $script:GlobalRows = @(New-VariableRow -Name 'breakglass' -Value 'bg1@%initialdomain%')
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%breakglass%' | Should -Be 'bg1@contoso.onmicrosoft.com'
+        }
+
+        It 'stops after two levels so a self-referencing variable cannot loop' {
+            $script:GlobalRows = @(New-VariableRow -Name 'loop' -Value 'x%loop%')
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%loop%' | Should -Be 'xx%loop%'
+        }
+    }
+
+    Context 'text without a token' {
+        It 'is returned unchanged without reading tenants or variables' {
+            $script:GlobalRows = @(New-VariableRow -Name 'sitename' -Value 'Contoso')
+            $Text = '{"requests":[{"id":"1","body":{"Identity":"user@contoso.com"}}]}'
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text $Text -EscapeForJson | Should -BeExactly $Text
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '' | Should -BeExactly ''
+            Should -Invoke Get-Tenants -Times 0 -Exactly
+            Should -Invoke Get-CIPPAzDataTableEntity -Times 0 -Exactly
+        }
+    }
+
     Context 'repeated resolution' {
         It 'is stable when the pipeline resolves the same text twice' {
             # Push-CIPPStandard resolves the settings, then the standard resolves its payload again.
@@ -653,6 +947,38 @@ Describe 'Get-CIPPTextReplacement' {
 
             $Twice | Should -Be $Once
             ($Twice | ConvertFrom-Json).v | Should -Be 'Contoso "HQ"'
+        }
+    }
+
+    Context 'directory role SIDs' {
+        BeforeEach {
+            $script:CachedRoles = @(
+                [pscustomobject]@{ id = '213b2724-13c2-4b72-b093-955d2e9f7320'; roleTemplateId = '62e90394-69f5-4237-9190-012177145e10' }
+            )
+            Mock -CommandName New-CIPPDbRequest -MockWith { $script:CachedRoles }
+        }
+
+        It 'resolves the role SID from the cached directoryRole object id' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '{"sid":"%globaladminsid%"}' -EscapeForJson |
+                Should -Be '{"sid":"S-1-12-1-557524772-1265767362-1570083760-544448302"}'
+            Should -Invoke New-CIPPDbRequest -Times 1 -Exactly -ParameterFilter { $Type -eq 'Roles' }
+        }
+
+        It 'throws instead of substituting an empty value when the role is not cached' {
+            { Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%deviceadminsid%' } |
+                Should -Throw '*%deviceadminsid%*'
+        }
+
+        It 'ignores a custom variable with the same name' {
+            $script:GlobalRows = @(New-VariableRow -Name 'globaladminsid' -Value 'S-1-12-1-1-2-3-4')
+
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%globaladminsid%' |
+                Should -Be 'S-1-12-1-557524772-1265767362-1570083760-544448302'
+        }
+
+        It 'does not read the cache when no role SID token is used' {
+            Get-CIPPTextReplacement -TenantFilter 'contoso.onmicrosoft.com' -Text '%tenantname%' | Should -Be 'Contoso Ltd'
+            Should -Invoke New-CIPPDbRequest -Times 0 -Exactly
         }
     }
 }

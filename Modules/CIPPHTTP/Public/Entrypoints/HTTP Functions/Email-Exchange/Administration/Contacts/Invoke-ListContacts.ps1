@@ -1,6 +1,3 @@
-using namespace System.Collections.Generic
-using namespace System.Text.RegularExpressions
-
 function Invoke-ListContacts {
     <#
     .FUNCTIONALITY
@@ -26,9 +23,9 @@ function Invoke-ListContacts {
     }
 
     # Pre-compiled regex for MailTip cleaning
-    $script:HtmlTagRegex ??= [regex]::new('<[^>]+>', [RegexOptions]::Compiled)
-    $script:LineBreakRegex ??= [regex]::new('\\n|\r\n|\r', [RegexOptions]::Compiled)
-    $script:SmtpPrefixRegex ??= [regex]::new('^SMTP:', [RegexOptions]::Compiled -bor [RegexOptions]::IgnoreCase)
+    $script:HtmlTagRegex ??= [regex]::new('<[^>]+>', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+    $script:LineBreakRegex ??= [regex]::new('\\n|\r\n|\r', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+    $script:SmtpPrefixRegex ??= [regex]::new('^SMTP:', [System.Text.RegularExpressions.RegexOptions]::Compiled -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 
     function ConvertTo-ContactObject {
         param($Contact, $MailContact)
@@ -51,7 +48,7 @@ function Invoke-ListContacts {
         if ($Contact.MobilePhone) { $phoneCapacity++ }
 
         $phones = if ($phoneCapacity -gt 0) {
-            $phoneList = [List[hashtable]]::new($phoneCapacity)
+            $phoneList = [System.Collections.Generic.List[hashtable]]::new($phoneCapacity)
             if ($Contact.Phone) {
                 $phoneList.Add(@{ type = 'business'; number = $Contact.Phone })
             }
@@ -88,7 +85,7 @@ function Invoke-ListContacts {
     try {
         if (![string]::IsNullOrWhiteSpace($ContactID)) {
             # Single contact request - keep existing complex formatting
-            Write-Host "Getting specific contact: $ContactID"
+            Write-Information "Getting specific contact: $ContactID"
 
             $Contact = New-EXORequest -tenantid $TenantFilter -cmdlet 'Get-Contact' -cmdParams @{
                 Identity = $ContactID
@@ -106,7 +103,7 @@ function Invoke-ListContacts {
 
         } else {
             # Get all contacts - simplified approach
-            Write-Host 'Getting all contacts'
+            Write-Information 'Getting all contacts'
 
             $ContactResponse = New-EXORequest -tenantid $TenantFilter -cmdlet 'Get-Contact' -cmdParams @{
                 Filter     = "RecipientTypeDetails -eq 'MailContact'"
@@ -134,7 +131,7 @@ function Invoke-ListContacts {
         $ErrorMessage = Get-NormalizedError -Message $_.Exception.Message
         $StatusCode = [HttpStatusCode]::InternalServerError
         $ContactResponse = $ErrorMessage
-        Write-Host "Error in ListContacts: $ErrorMessage"
+        Write-Information "Error in ListContacts: $ErrorMessage"
     }
 
     return ([HttpResponseContext]@{

@@ -241,6 +241,37 @@ Describe 'Format-CIPPCAPolicy' {
         }
     }
 
+    Context 'present condition blocks get their omitted exclusions cleared' {
+        BeforeAll {
+            $script:Partial = Convert-Policy '{
+                "displayName": "CA201",
+                "conditions": {
+                    "platforms": { "includePlatforms": ["android"] },
+                    "locations": { "includeLocations": ["All"] },
+                    "clientApplications": { "includeServicePrincipals": ["ServicePrincipalsInMyTenant"] },
+                    "users": { "includeUsers": ["None"] }
+                },
+                "grantControls": { "operator": "OR", "builtInControls": ["mfa"] }
+            }'
+        }
+
+        It 'restores absent <Property> on <Block> as an empty array' -ForEach @(
+            @{ Block = 'locations'; Property = 'excludeLocations' }
+            @{ Block = 'platforms'; Property = 'excludePlatforms' }
+            @{ Block = 'clientApplications'; Property = 'excludeServicePrincipals' }
+        ) {
+            $Parent = $script:Partial.conditions.$Block
+            $Parent.PSObject.Properties.Name | Should -Contain $Property
+            ($null -eq $Parent.$Property) | Should -BeFalse
+            @($Parent.$Property).Count | Should -Be 0
+        }
+
+        It 'serialises the cleared exclusion into the PATCH body' {
+            $Json = ConvertTo-Json -InputObject $script:Partial -Depth 20 -Compress
+            $Json | Should -Match '"excludeLocations":\[\]'
+        }
+    }
+
     Context 'populated containers are left intact' {
         BeforeAll {
             $script:Kept = Convert-Policy '{
@@ -323,6 +354,60 @@ Describe 'Format-CIPPCAPolicy' {
                 }
             }'
             $Policy.conditions.applications.applicationFilter.rule | Should -Be 'application.tag -eq "x"'
+        }
+    }
+
+    Context 'sessionControls.signInFrequency canonicalization' {
+        It 'casts a numeric string value to an int' {
+            $Policy = Convert-Policy '{
+                "displayName": "CA201",
+                "conditions": { "users": { "includeUsers": ["All"] } },
+                "sessionControls": { "signInFrequency": { "isEnabled": true, "frequencyInterval": "timeBased", "type": "hours", "value": "12" } }
+            }'
+            $Policy.sessionControls.signInFrequency.value | Should -Be 12
+            $Policy.sessionControls.signInFrequency.value | Should -BeOfType [int]
+        }
+
+        It 'sets value and type to explicit null when frequencyInterval is everyTime' {
+            $Policy = Convert-Policy '{
+                "displayName": "CA201",
+                "conditions": { "users": { "includeUsers": ["All"] } },
+                "sessionControls": { "signInFrequency": { "isEnabled": true, "frequencyInterval": "everyTime" } }
+            }'
+            $Policy.sessionControls.signInFrequency.PSObject.Properties.Name | Should -Contain 'value'
+            $Policy.sessionControls.signInFrequency.PSObject.Properties.Name | Should -Contain 'type'
+            $Policy.sessionControls.signInFrequency.value | Should -BeNullOrEmpty
+            $Policy.sessionControls.signInFrequency.type | Should -BeNullOrEmpty
+        }
+
+        It 'overrides a stale value/type with null even when everyTime carries leftovers' {
+            $Policy = Convert-Policy '{
+                "displayName": "CA201",
+                "conditions": { "users": { "includeUsers": ["All"] } },
+                "sessionControls": { "signInFrequency": { "isEnabled": true, "frequencyInterval": "everyTime", "type": "hours", "value": "12" } }
+            }'
+            $Policy.sessionControls.signInFrequency.value | Should -BeNullOrEmpty
+            $Policy.sessionControls.signInFrequency.type | Should -BeNullOrEmpty
+        }
+
+        It 'leaves an int value under timeBased unchanged' {
+            $Policy = Convert-Policy '{
+                "displayName": "CA201",
+                "conditions": { "users": { "includeUsers": ["All"] } },
+                "sessionControls": { "signInFrequency": { "isEnabled": true, "frequencyInterval": "timeBased", "type": "days", "value": 4 } }
+            }'
+            $Policy.sessionControls.signInFrequency.value | Should -Be 4
+            $Policy.sessionControls.signInFrequency.type | Should -Be 'days'
+        }
+
+        It 'casts a disabled signInFrequency with a string value too - Graph validates disabled sub-objects' {
+            $Policy = Convert-Policy '{
+                "displayName": "CA201",
+                "conditions": { "users": { "includeUsers": ["All"] } },
+                "sessionControls": { "signInFrequency": { "isEnabled": false, "frequencyInterval": "timeBased", "type": "hours", "value": "12" } }
+            }'
+            $Policy.sessionControls.signInFrequency.value | Should -Be 12
+            $Policy.sessionControls.signInFrequency.value | Should -BeOfType [int]
         }
     }
 

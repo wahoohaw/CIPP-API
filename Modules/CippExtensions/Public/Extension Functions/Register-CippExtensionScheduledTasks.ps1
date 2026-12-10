@@ -31,6 +31,18 @@ function Register-CIPPExtensionScheduledTasks {
         $ExtensionConfig = $Config.$Extension
         if ($ExtensionConfig.Enabled -eq $true -or $Extension -eq 'CustomData') {
             if ($Extension -eq 'Sherweb') {
+                # Mapping a tenant for CSP licensing must not enrol it into daily migration checks.
+                # Only schedule migration tasks when automated migration is explicitly enabled; when
+                # it is off, clean up any tasks that were previously created so they stop firing.
+                if ($ExtensionConfig.AutoMigrations -ne $true) {
+                    $SherwebMigTasks | ForEach-Object {
+                        Write-Information "Sherweb automated migration disabled: Cleaning up scheduled task $($_.Name) for tenant $($_.Tenant)"
+                        $Entity = $_ | Select-Object -Property PartitionKey, RowKey
+                        Remove-CIPPAzDataTableEntity -Force @ScheduledTasksTable -Entity $Entity
+                    }
+                    $SherwebMigTasks = @() # Clear the list since we removed them all
+                    continue
+                }
                 # Sherweb migration tasks - schedule per mapped tenant
                 $SherwebMappings = Get-CIPPAzDataTableEntity @MappingsTable -Filter "PartitionKey eq 'SherwebMapping'"
                 foreach ($Mapping in $SherwebMappings) {
@@ -63,14 +75,15 @@ function Register-CIPPExtensionScheduledTasks {
             }
             if ($Extension -eq 'CustomData') {
                 $CustomDataMappingTable = Get-CIPPTable -TableName CustomDataMappings
+                $TenantLookup = Get-CIPPTenantLookup -Tenants $Tenants
                 $Mappings = Get-CIPPAzDataTableEntity @CustomDataMappingTable | ForEach-Object {
                     $Mapping = $_.JSON | ConvertFrom-Json
                     if ($Mapping.sourceType.value -eq 'reportingDb' -or $Mapping.sourceType.value -eq 'extensionSync') {
                         $TenantMappings = if ($Mapping.tenantFilter.value -contains 'AllTenants') {
                             $Tenants
                         } else {
-                            foreach ($TenantMapping in $TenantMappings) {
-                                $TenantMapping | Where-Object { $_.customerId -eq $Mapping.tenantFilter.value -or $_.defaultDomainName -eq $Mapping.tenantFilter.value }
+                            foreach ($Value in @((Expand-CIPPTenantGroups -TenantFilter $Mapping.tenantFilter).value)) {
+                                if ($TenantLookup["$Value"]) { $TenantLookup["$Value"] }
                             }
                         }
                         foreach ($TenantMapping in $TenantMappings) {
@@ -165,14 +178,14 @@ function Register-CIPPExtensionScheduledTasks {
         }
     }
     foreach ($Task in $PushTasks) {
-        if ($Task.Tenant -notin $MappedTenants) {
+        if ($Task.SyncType -in $Extensions -and $Task.Tenant -notin $MappedTenants) {
             Write-Information "Tenant Removed: Cleaning up scheduled task $($Task.Name) for tenant $($Task.TenantFilter)"
             $Entity = $Task | Select-Object -Property PartitionKey, RowKey
             Remove-CIPPAzDataTableEntity -Force @ScheduledTasksTable -Entity $Entity
         }
     }
     foreach ($Task in $SherwebMigTasks) {
-        if ($Task.Tenant -notin $MappedTenants) {
+        if ('Sherweb' -in $Extensions -and $Task.Tenant -notin $MappedTenants) {
             Write-Information "Tenant Removed: Cleaning up scheduled task $($Task.Name) for tenant $($Task.TenantFilter)"
             $Entity = $Task | Select-Object -Property PartitionKey, RowKey
             Remove-CIPPAzDataTableEntity -Force @ScheduledTasksTable -Entity $Entity

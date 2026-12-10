@@ -7,6 +7,7 @@ function Invoke-AddTenant {
     #>
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
+    $APIName = $Request.Params.CIPPEndpoint
     $Headers = $Request.Headers
 
 
@@ -40,7 +41,7 @@ function Invoke-AddTenant {
         'GetOrganizationProfile' {
             $OrganizationProfileUri = 'https://api.partnercenter.microsoft.com/v1/profiles/organization'
             try {
-                $OrgResponse = New-GraphGetRequest -uri $OrganizationProfileUri -scope 'https://api.partnercenter.microsoft.com/.default' -NoAuthCheck $true -AddedHeaders $Headers
+                $OrgResponse = New-GraphGetRequest -uri $OrganizationProfileUri -scope 'https://api.partnercenter.microsoft.com/.default' -NoAuthCheck $true
                 # remove the first character from the response and then convert from JSON
                 if (!$OrgResponse.id -and $OrgResponse -notmatch '^{') {
                     $OrgResponse = $OrgResponse.Substring(1) | ConvertFrom-Json
@@ -56,7 +57,7 @@ function Invoke-AddTenant {
                             resultText = "Failed to retrieve organization profile: $($_.Exception.Message)"
                         })
                 }
-                $StatusCode = [HttpStatusCode]::BadRequest
+                $StatusCode = [HttpStatusCode]::InternalServerError
             }
         }
         'AddTenant' {
@@ -70,7 +71,7 @@ function Invoke-AddTenant {
                 $PartnerCenterUri = 'https://api.partnercenter.microsoft.com/accountenrollments/v1/accountexternalresourcekeys?accountIds={0}&keyType=mpnId' -f $env:TenantID
                 $MPNId = New-GraphGetRequest -uri $PartnerCenterUri -scope 'https://api.partnercenter.microsoft.com/.default' -NoAuthCheck $true
                 $AssociatedPartnerId = $MpnId.items[0].keyValue
-                Write-Host "Tier 2 CSP - Associated Partner ID: $AssociatedPartnerId"
+                Write-Information "Tier 2 CSP - Associated Partner ID: $AssociatedPartnerId"
                 $CanCreateCustomers = $true
             } elseif ($PartnerType -eq 'resellerPartnerDelegatedAdmin') {
                 # Tier 1 CSP
@@ -78,10 +79,12 @@ function Invoke-AddTenant {
             }
 
             if (!$CanCreateCustomers) {
+                $Result = 'You do not have permission to create customers. You must be a Tier 1 or Tier 2 CSP.'
+                Write-LogMessage -headers $Headers -API $APIName -message $Result -Sev 'Error'
                 $Body = @{
-                    $Results = @(@{
+                    Results = @(@{
                             state      = 'error'
-                            resultText = 'You do not have permission to create customers. You must be a Tier 1 or Tier 2 CSP.'
+                            resultText = $Result
                         })
                 }
             } else {
@@ -147,6 +150,8 @@ function Invoke-AddTenant {
                     ####
 
 
+                    $Result = "Tenant created successfully for $TenantName.onmicrosoft.com (username: $($Response.userCredentials.userName)@$TenantName.onmicrosoft.com)"
+                    Write-LogMessage -headers $Headers -API $APIName -message $Result -Sev 'Info'
                     $Body = @{
                         Results = @(@{
                                 state      = 'success'
@@ -155,13 +160,16 @@ function Invoke-AddTenant {
                             })
                     }
                 } catch {
+                    $ErrorMessage = Get-CippException -Exception $_
+                    $Result = "Failed to create tenant: $($ErrorMessage.NormalizedError)"
+                    Write-LogMessage -headers $Headers -API $APIName -message $Result -Sev 'Error' -LogData $ErrorMessage
                     $Body = @{
                         Results = @(@{
                                 state      = 'error'
-                                resultText = "Failed to create tenant: $($_.Exception.Message)"
+                                resultText = $Result
                             })
                     }
-                    $StatusCode = [HttpStatusCode]::BadRequest
+                    $StatusCode = [HttpStatusCode]::InternalServerError
                 }
             }
         }
@@ -186,17 +194,23 @@ function Invoke-AddTenant {
                     ValidationStatus   = $Response.status
                 }
             } catch {
-                return @{
-                    state      = 'Error'
-                    resultText = "Address validation failed: $($_.Exception.Message)"
-                }
+                return ([HttpResponseContext]@{
+                        StatusCode = [HttpStatusCode]::InternalServerError
+                        Body       = @{
+                            state      = 'Error'
+                            resultText = "Address validation failed: $($_.Exception.Message)"
+                        }
+                    })
             }
         }
         default {
-            return @{
-                state      = 'Error'
-                resultText = "Invalid action specified: $($Request.Body.Action)"
-            }
+            return ([HttpResponseContext]@{
+                    StatusCode = [HttpStatusCode]::BadRequest
+                    Body       = @{
+                        state      = 'Error'
+                        resultText = "Invalid action specified: $($Request.Body.Action)"
+                    }
+                })
         }
     }
 

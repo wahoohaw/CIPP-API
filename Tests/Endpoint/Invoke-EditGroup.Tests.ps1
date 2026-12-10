@@ -48,6 +48,12 @@ BeforeAll {
     if (-not $ErrorTextPath) { throw 'Could not locate Get-CippExoErrorText.ps1 under Modules/' }
     . $ErrorTextPath
 
+    # Real helper: Send As on a group reuses the mailbox permission cmdlet builder.
+    $MailboxPermissionPath = Get-ChildItem -Path (Join-Path $RepoRoot 'Modules') -Recurse -Filter 'Set-CIPPMailboxPermission.ps1' -File -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty FullName
+    if (-not $MailboxPermissionPath) { throw 'Could not locate Set-CIPPMailboxPermission.ps1 under Modules/' }
+    . $MailboxPermissionPath
+
     . $FunctionPath
 
     # The Edit Group page posts the group as an autocomplete option carrying its type.
@@ -264,6 +270,23 @@ Describe 'Invoke-EditGroup - membership' {
             }
         }
 
+        It 'reports a member without a sign-in name by display name and ID' {
+            $Request = New-GroupRequest -GroupType 'Security' -Body @{
+                RemoveMember = @([pscustomobject]@{
+                        label       = 'Nested (Security Group)'
+                        value       = 'nested-guid'
+                        addedFields = [pscustomobject]@{ userPrincipalName = $null; displayName = 'Nested'; id = 'nested-guid' }
+                    })
+            }
+            Mock -CommandName New-GraphBulkRequest -MockWith {
+                @([pscustomobject]@{ id = 'removeMember-nested-guid'; status = 204 })
+            }
+
+            $Response = Invoke-EditGroup -Request $Request
+
+            $Response.Body.Results | Should -Contain 'Success - Removed member Nested (nested-guid) from All Office group'
+        }
+
         It 'uses Remove-DistributionGroupMember for a distribution list' {
             $Request = New-GroupRequest -GroupType 'Distribution List' -Body @{
                 RemoveMember = @(New-Member -Upn 'sseck@contoso.com' -Value 'user-guid')
@@ -293,6 +316,56 @@ Describe 'Invoke-EditGroup - membership' {
         }
     }
 
+    Context 'Removing contacts' {
+        It 'removes a contact from a <GroupType> by its object ID' -ForEach @(
+            @{ GroupType = 'Distribution List' }
+            @{ GroupType = 'Mail-Enabled Security' }
+        ) {
+            $Request = New-GroupRequest -GroupType $GroupType -Body @{
+                RemoveContact = @([pscustomobject]@{
+                        label       = 'Ann Contact (ann@gmail.com)'
+                        value       = 'ann@gmail.com'
+                        addedFields = [pscustomobject]@{ id = '6f1c2f4e-0d3b-4c3a-9a51-6f0f1d2b9c11' }
+                    })
+            }
+
+            $Response = Invoke-EditGroup -Request $Request
+
+            Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter {
+                $cmdletArray[0].CmdletInput.CmdletName -eq 'Remove-DistributionGroupMember' -and
+                $cmdletArray[0].CmdletInput.Parameters.Identity -eq 'group-guid' -and
+                $cmdletArray[0].CmdletInput.Parameters.Member -eq '6f1c2f4e-0d3b-4c3a-9a51-6f0f1d2b9c11' -and
+                $cmdletArray[0].CmdletInput.Parameters.BypassSecurityGroupManagerCheck -eq $true
+            }
+            $Response.Body.Results | Should -Contain 'Success - Removed contact ann@gmail.com from All Office group'
+        }
+
+        It 'falls back to the address when the option carries no object ID' {
+            $Request = New-GroupRequest -GroupType 'Distribution List' -Body @{
+                RemoveContact = @([pscustomobject]@{ label = 'ann@gmail.com'; value = 'ann@gmail.com' })
+            }
+
+            $Response = Invoke-EditGroup -Request $Request
+
+            Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter {
+                $cmdletArray[0].CmdletInput.Parameters.Member -eq 'ann@gmail.com'
+            }
+            $Response.Body.Results | Should -Contain 'Success - Removed contact ann@gmail.com from All Office group'
+        }
+
+        It 'refuses to remove a contact from a security group' {
+            $Request = New-GroupRequest -GroupType 'Security' -Body @{
+                RemoveContact = @([pscustomobject]@{ value = 'ann@gmail.com'; addedFields = [pscustomobject]@{ id = 'contact-guid' } })
+            }
+
+            $Response = Invoke-EditGroup -Request $Request
+
+            Should -Invoke New-ExoBulkRequest -Times 0 -Exactly
+            $Response.Body.Results | Should -Contain 'You cannot remove a contact from a Security Group'
+            Should -Invoke Write-LogMessage -ParameterFilter { $API -eq 'EditGroup' -and $message -eq 'You cannot remove a contact from a Security Group' }
+        }
+    }
+
     Context 'Devices' {
         It 'refuses to add a device to a <GroupType> instead of sending a doomed request' -ForEach @(
             @{ GroupType = 'Distribution List' }
@@ -318,6 +391,41 @@ Describe 'Invoke-EditGroup - membership' {
             Should -Invoke New-GraphBulkRequest -Times 1 -Exactly -ParameterFilter {
                 $Requests[0].body.'members@odata.bind' -contains 'https://graph.microsoft.com/v1.0/directoryObjects/device-guid'
             }
+        }
+
+        It 'removes a device from a security group and reports it by name and ID' {
+            $Request = New-GroupRequest -GroupType 'Security' -Body @{
+                RemoveDevice = @([pscustomobject]@{
+                        label       = 'LAPTOP-01 (Windows)'
+                        value       = 'device-guid'
+                        addedFields = [pscustomobject]@{ displayName = 'LAPTOP-01' }
+                    })
+            }
+            Mock -CommandName New-GraphBulkRequest -MockWith {
+                @([pscustomobject]@{ id = 'removeDevice-device-guid'; status = 204 })
+            }
+
+            $Response = Invoke-EditGroup -Request $Request
+
+            Should -Invoke New-GraphBulkRequest -Times 1 -Exactly -ParameterFilter {
+                $Requests[0].method -eq 'DELETE' -and
+                $Requests[0].url -eq 'groups/group-guid/members/device-guid/$ref'
+            }
+            $Response.Body.Results | Should -Contain 'Success - Removed device LAPTOP-01 (device-guid) from All Office group'
+        }
+
+        It 'rejects the whole request with 400 when a device removal targets a distribution list' {
+            $Request = New-GroupRequest -GroupType 'Distribution List' -Body @{
+                RemoveDevice = @([pscustomobject]@{ label = 'LAPTOP-01'; value = 'device-guid' })
+                AddMember    = @(New-Member -Upn 'sseck@contoso.com' -Value 'user-guid')
+            }
+
+            $Response = Invoke-EditGroup -Request $Request
+
+            $Response.StatusCode | Should -Be ([HttpStatusCode]::BadRequest)
+            $Response.Body.Results | Should -Be 'Devices cannot be removed from a Distribution List group. No changes were made.'
+            Should -Invoke New-GraphBulkRequest -Times 0 -Exactly
+            Should -Invoke New-ExoBulkRequest -Times 0 -Exactly
         }
     }
 
@@ -534,5 +642,271 @@ Describe 'Invoke-EditGroup - membership' {
 
             Should -Invoke New-ExoBulkRequest -Times 1 -Exactly
         }
+    }
+    Context 'Group-based licensing' {
+        # Entra licenses any security-enabled group, synced from on-prem or not; only a group
+        # without securityEnabled (distribution list, plain M365 group) is refused by Graph.
+        It 'assigns licenses to a <Name>' -ForEach @(
+            @{ Name = 'security group'; GroupTypes = @(); Mail = $false; Sec = $true }
+            @{ Name = 'mail-enabled security group'; GroupTypes = @(); Mail = $true; Sec = $true }
+            @{ Name = 'security-enabled Microsoft 365 group'; GroupTypes = @('Unified'); Mail = $true; Sec = $true }
+            @{ Name = 'synced mail-enabled security group'; GroupTypes = @(); Mail = $true; Sec = $true; Synced = $true }
+        ) {
+            Mock -CommandName New-GraphGetRequest -MockWith {
+                [pscustomobject]@{ id = 'group-guid'; displayName = 'All Office'; groupTypes = $GroupTypes; mailEnabled = $Mail; securityEnabled = $Sec; onPremisesSyncEnabled = [bool]$Synced }
+            }
+            $Request = New-GroupRequest -GroupType 'Security' -Body @{ AddLicenses = @(@{ value = 'sku-guid' }) }
+
+            $null = Invoke-EditGroup -Request $Request
+
+            Should -Invoke Set-CIPPGroupLicense -Times 1 -Exactly -ParameterFilter { $AddLicenses -contains 'sku-guid' }
+        }
+
+        It 'skips licenses on a <Name>' -ForEach @(
+            @{ Name = 'distribution list'; GroupTypes = @(); Mail = $true; Sec = $false }
+            @{ Name = 'Microsoft 365 group without security'; GroupTypes = @('Unified'); Mail = $true; Sec = $false }
+        ) {
+            Mock -CommandName New-GraphGetRequest -MockWith {
+                [pscustomobject]@{ id = 'group-guid'; displayName = 'All Office'; groupTypes = $GroupTypes; mailEnabled = $Mail; securityEnabled = $Sec }
+            }
+            $Request = New-GroupRequest -GroupType 'Security' -Body @{ AddLicenses = @(@{ value = 'sku-guid' }) }
+
+            $null = Invoke-EditGroup -Request $Request
+
+            Should -Invoke Set-CIPPGroupLicense -Times 0 -Exactly
+        }
+
+        It 'falls back to the posted <GroupType> type when the lookup carries no flags' -ForEach @(
+            @{ GroupType = 'Security' }
+            @{ GroupType = 'Mail-Enabled Security' }
+        ) {
+            $Request = New-GroupRequest -GroupType $GroupType -Body @{ AddLicenses = @(@{ value = 'sku-guid' }) }
+
+            $null = Invoke-EditGroup -Request $Request
+
+            Should -Invoke Set-CIPPGroupLicense -Times 1 -Exactly
+        }
+    }
+}
+
+Describe 'Invoke-EditGroup - send permissions' {
+    BeforeEach {
+        Mock -CommandName Write-LogMessage -MockWith { }
+        Mock -CommandName New-GraphGetRequest -MockWith { [pscustomobject]@{ id = 'group-guid'; displayName = 'All Office' } }
+        Mock -CommandName New-GraphBulkRequest -MockWith { @() }
+        Mock -CommandName New-ExoBulkRequest -MockWith { @() }
+        Mock -CommandName New-ExoRequest -MockWith { @() }
+    }
+
+    It 'grants Send As on a <GroupType> through Add-RecipientPermission' -ForEach @(
+        @{ GroupType = 'Distribution List' }
+        @{ GroupType = 'Mail-Enabled Security' }
+        @{ GroupType = 'Microsoft 365' }
+    ) {
+        $Request = New-GroupRequest -GroupType $GroupType -Body @{
+            AddSendAs = @(New-Member -Upn 'boss@contoso.com' -Value 'boss-guid')
+        }
+
+        $null = Invoke-EditGroup -Request $Request
+
+        Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter {
+            $Op = $cmdletArray | Where-Object { $_.CmdletInput.CmdletName -eq 'Add-RecipientPermission' }
+            $Op.CmdletInput.Parameters.Identity -eq 'group-guid' -and
+            $Op.CmdletInput.Parameters.Trustee -eq 'boss@contoso.com' -and
+            $Op.CmdletInput.Parameters.accessRights -contains 'SendAs'
+        }
+    }
+
+    It 'removes Send As through Remove-RecipientPermission' {
+        $Request = New-GroupRequest -GroupType 'Distribution List' -Body @{
+            RemoveSendAs = @([pscustomobject]@{ label = 'drop@contoso.com'; value = 'drop@contoso.com' })
+        }
+
+        $null = Invoke-EditGroup -Request $Request
+
+        Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter {
+            $Op = $cmdletArray | Where-Object { $_.CmdletInput.CmdletName -eq 'Remove-RecipientPermission' }
+            $Op.CmdletInput.Parameters.Trustee -eq 'drop@contoso.com'
+        }
+    }
+
+    It 'sends every Send on Behalf change on a distribution list as one Set-DistributionGroup call' {
+        $Request = New-GroupRequest -GroupType 'Distribution List' -Body @{
+            AddSendOnBehalf    = @(New-Member -Upn 'boss@contoso.com' -Value 'boss-guid')
+            RemoveSendOnBehalf = @([pscustomobject]@{ label = 'Drop'; value = 'drop@contoso.com' })
+        }
+
+        $null = Invoke-EditGroup -Request $Request
+
+        Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter {
+            $Ops = @($cmdletArray | Where-Object { $_.CmdletInput.CmdletName -eq 'Set-DistributionGroup' })
+            $Change = $Ops[0].CmdletInput.Parameters.GrantSendOnBehalfTo
+            $Ops.Count -eq 1 -and
+            $Ops[0].CmdletInput.Parameters.BypassSecurityGroupManagerCheck -eq $true -and
+            $Change.'@odata.type' -eq '#Exchange.GenericHashTable' -and
+            $Change.add -contains 'boss@contoso.com' -and
+            $Change.remove -contains 'drop@contoso.com'
+        }
+    }
+
+    It 'uses Set-UnifiedGroup for Send on Behalf on a Microsoft 365 group' {
+        $Request = New-GroupRequest -GroupType 'Microsoft 365' -Body @{
+            AddSendOnBehalf = @(New-Member -Upn 'boss@contoso.com' -Value 'boss-guid')
+        }
+
+        $null = Invoke-EditGroup -Request $Request
+
+        Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter {
+            $Op = $cmdletArray | Where-Object { $_.CmdletInput.CmdletName -eq 'Set-UnifiedGroup' }
+            $Op.CmdletInput.Parameters.GrantSendOnBehalfTo.add -contains 'boss@contoso.com' -and
+            -not $Op.CmdletInput.Parameters.ContainsKey('BypassSecurityGroupManagerCheck')
+        }
+    }
+
+    It 'ignores send permissions on a security group that has no mailbox' {
+        $Request = New-GroupRequest -GroupType 'Security' -Body @{
+            AddSendAs       = @(New-Member -Upn 'boss@contoso.com' -Value 'boss-guid')
+            AddSendOnBehalf = @(New-Member -Upn 'boss@contoso.com' -Value 'boss-guid')
+        }
+
+        $null = Invoke-EditGroup -Request $Request
+
+        Should -Invoke New-ExoBulkRequest -Times 0 -Exactly
+    }
+
+    It 'explains a Send on Behalf rejection for a user without a mailbox' {
+        Mock -CommandName New-ExoBulkRequest -MockWith {
+            param($cmdletArray)
+            @([pscustomobject]@{
+                    target        = 'group-guid'
+                    error         = 'Ex94914C|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|Couldn''t find object "nobox@contoso.com". Please make sure that it was spelled correctly or specify a different object.'
+                    OperationGuid = $cmdletArray[0].OperationGuid
+                })
+        }
+        $Request = New-GroupRequest -GroupType 'Distribution List' -Body @{
+            AddSendOnBehalf = @(New-Member -Upn 'nobox@contoso.com' -Value 'nobox-guid')
+        }
+
+        $Response = Invoke-EditGroup -Request $Request
+
+        $Response.Body.Results | Should -Contain 'Error - Send on Behalf was not changed on All Office: nobox@contoso.com has no mailbox. Send on Behalf can only be given to users with a mailbox.'
+    }
+
+    It 'reports each send permission change back to the operator' {
+        $Request = New-GroupRequest -GroupType 'Distribution List' -Body @{
+            AddSendAs       = @(New-Member -Upn 'boss@contoso.com' -Value 'boss-guid')
+            AddSendOnBehalf = @(New-Member -Upn 'keep@contoso.com' -Value 'keep-guid')
+        }
+
+        $Response = Invoke-EditGroup -Request $Request
+
+        $Response.Body.Results | Should -Contain 'Success - Granted boss@contoso.com Send As on All Office group'
+        $Response.Body.Results | Should -Contain 'Success - Granted keep@contoso.com Send on Behalf on All Office group'
+    }
+}
+
+# Aliases ride the Exchange bulk batch as one EmailAddresses add/remove call. The primary address is
+# a separate direct call after the batch: Exchange refuses EmailAddresses and PrimarySmtpAddress
+# together, and a new primary that was just added as an alias needs the alias to land first.
+Describe 'Invoke-EditGroup - email addresses' {
+    BeforeEach {
+        Mock -CommandName Write-LogMessage -MockWith { }
+        Mock -CommandName New-GraphGetRequest -MockWith { [pscustomobject]@{ id = 'group-guid'; displayName = 'All Office'; mail = 'office@contoso.com' } }
+        Mock -CommandName New-GraphBulkRequest -MockWith { @() }
+        Mock -CommandName New-ExoBulkRequest -MockWith { @() }
+        Mock -CommandName New-ExoRequest -MockWith { @() }
+    }
+
+    It 'sends alias adds and removes on a <GroupType> as one <Cmdlet> call' -ForEach @(
+        @{ GroupType = 'Microsoft 365'; Cmdlet = 'Set-UnifiedGroup'; Bypass = $false }
+        @{ GroupType = 'Distribution List'; Cmdlet = 'Set-DistributionGroup'; Bypass = $true }
+        @{ GroupType = 'Mail-Enabled Security'; Cmdlet = 'Set-DistributionGroup'; Bypass = $true }
+    ) {
+        # The page posts added aliases as plain strings and removed ones as autocomplete options
+        $Request = New-GroupRequest -GroupType $GroupType -Body @{
+            AddedAliases   = @('new@contoso.com', 'smtp:prefixed@contoso.com')
+            RemovedAliases = @([pscustomobject]@{ label = 'old@contoso.com'; value = 'old@contoso.com' })
+        }
+
+        $null = Invoke-EditGroup -Request $Request
+
+        Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter {
+            $Ops = @($cmdletArray | Where-Object { $_.CmdletInput.CmdletName -eq $Cmdlet })
+            $Change = $Ops[0].CmdletInput.Parameters.EmailAddresses
+            $Ops.Count -eq 1 -and
+            $Ops[0].CmdletInput.Parameters.Identity -eq 'group-guid' -and
+            $Ops[0].CmdletInput.Parameters.ContainsKey('BypassSecurityGroupManagerCheck') -eq $Bypass -and
+            $Change.'@odata.type' -eq '#Exchange.GenericHashTable' -and
+            ($Change.add -join ',') -eq 'smtp:new@contoso.com,smtp:prefixed@contoso.com' -and
+            ($Change.remove -join ',') -eq 'smtp:old@contoso.com'
+        }
+    }
+
+    It 'reports each alias change back to the operator' {
+        $Request = New-GroupRequest -GroupType 'Microsoft 365' -Body @{
+            AddedAliases   = @('new@contoso.com')
+            RemovedAliases = @([pscustomobject]@{ label = 'old@contoso.com'; value = 'old@contoso.com' })
+        }
+
+        $Response = Invoke-EditGroup -Request $Request
+
+        $Response.Body.Results | Should -Contain 'Success - Added alias new@contoso.com to All Office group'
+        $Response.Body.Results | Should -Contain 'Success - Removed alias old@contoso.com from All Office group'
+    }
+
+    It 'reports an Exchange rejection of the alias change as an error' {
+        Mock -CommandName New-ExoBulkRequest -MockWith {
+            param($cmdletArray)
+            @([pscustomobject]@{
+                    target        = 'group-guid'
+                    error         = 'The proxy address "smtp:new@contoso.com" is already being used.'
+                    OperationGuid = $cmdletArray[0].OperationGuid
+                })
+        }
+        $Request = New-GroupRequest -GroupType 'Distribution List' -Body @{ AddedAliases = @('new@contoso.com') }
+
+        $Response = Invoke-EditGroup -Request $Request
+
+        @($Response.Body.Results) -like 'Error - *already being used*' | Should -HaveCount 1
+        @($Response.Body.Results) -like 'Success - Added alias*' | Should -HaveCount 0
+    }
+
+    It 'sets the primary address on a <GroupType> through a direct <Cmdlet> call' -ForEach @(
+        @{ GroupType = 'Microsoft 365'; Cmdlet = 'Set-UnifiedGroup' }
+        @{ GroupType = 'Distribution List'; Cmdlet = 'Set-DistributionGroup' }
+        @{ GroupType = 'Mail-Enabled Security'; Cmdlet = 'Set-DistributionGroup' }
+    ) {
+        $Request = New-GroupRequest -GroupType $GroupType -Body @{ PrimarySmtpAddress = 'sales@contoso.com' }
+
+        $Response = Invoke-EditGroup -Request $Request
+
+        Should -Invoke New-ExoRequest -Times 1 -Exactly -ParameterFilter {
+            $cmdlet -eq $Cmdlet -and
+            $cmdParams.Identity -eq 'group-guid' -and
+            $cmdParams.PrimarySmtpAddress -eq 'sales@contoso.com' -and
+            -not $cmdParams.ContainsKey('EmailAddresses')
+        }
+        $Response.Body.Results | Should -Contain 'Success - Set primary email address of All Office group to sales@contoso.com. The previous address is kept as an alias.'
+    }
+
+    It 'reports a rejected primary address as an error' {
+        Mock -CommandName New-ExoRequest -MockWith { throw 'The domain fabrikam.com is not an accepted domain.' }
+        $Request = New-GroupRequest -GroupType 'Microsoft 365' -Body @{ PrimarySmtpAddress = 'sales@fabrikam.com' }
+
+        $Response = Invoke-EditGroup -Request $Request
+
+        @($Response.Body.Results) -like 'Error - Failed to set primary email address of All Office group to sales@fabrikam.com:*not an accepted domain*' | Should -HaveCount 1
+    }
+
+    It 'ignores email address changes on a security group that has no mailbox' {
+        $Request = New-GroupRequest -GroupType 'Security' -Body @{
+            AddedAliases       = @('new@contoso.com')
+            PrimarySmtpAddress = 'sales@contoso.com'
+        }
+
+        $null = Invoke-EditGroup -Request $Request
+
+        Should -Invoke New-ExoBulkRequest -Times 0 -Exactly
+        Should -Invoke New-ExoRequest -Times 0 -Exactly
     }
 }

@@ -54,7 +54,7 @@ function Set-CIPPDBCacheIntunePolicies {
                 [PSCustomObject]@{ Type = 'DeviceEnrollmentConfigurations'; CacheType = 'IntuneDeviceEnrollmentConfigurations'; Uri = '/deviceManagement/deviceEnrollmentConfigurations?$top=999'; FetchAssignments = $true }
                 [PSCustomObject]@{ Type = 'AppleUserInitiatedEnrollmentProfiles'; CacheType = 'IntuneAppleUserInitiatedEnrollmentProfiles'; Uri = '/deviceManagement/appleUserInitiatedEnrollmentProfiles?$top=999'; FetchAssignments = $true }
                 [PSCustomObject]@{ Type = 'DeviceManagementScripts'; CacheType = 'IntuneDeviceManagementScripts'; Uri = '/deviceManagement/deviceManagementScripts?$top=999&$expand=assignments' }
-                [PSCustomObject]@{ Type = 'MobileApps'; CacheType = 'IntuneMobileApps'; Uri = '/deviceAppManagement/mobileApps?$top=999&$select=id,displayName,description,publisher,isAssigned,createdDateTime,lastModifiedDateTime'; FetchAssignments = $true }
+                [PSCustomObject]@{ Type = 'MobileApps'; CacheType = 'IntuneMobileApps'; Uri = '/deviceAppManagement/mobileApps?$top=999&$select=id,displayName,description,publisher,isAssigned,createdDateTime,lastModifiedDateTime,notes,microsoft.graph.win32LobApp/displayVersion'; FetchAssignments = $true }
             )) {
             $PolicyTypes.Add($LegacyType)
         }
@@ -82,7 +82,12 @@ function Set-CIPPDBCacheIntunePolicies {
 
         # Cache the group snapshot used by this report without overwriting the richer,
         # tenant-wide Groups cache used elsewhere.
-        $GroupResult = $PolicyResults | Where-Object { $_.id -eq 'Groups' } | Select-Object -First 1
+        $ResultById = @{}
+        foreach ($PolicyResult in $PolicyResults) {
+            $ResultKey = [string]$PolicyResult.id
+            if (-not $ResultById.ContainsKey($ResultKey)) { $ResultById[$ResultKey] = $PolicyResult }
+        }
+        $GroupResult = $ResultById['Groups']
         # Replace cached rows only after Graph confirms a successful 2xx response.
         if (-not $GroupResult) {
             & $AddWarning 'Intune policy group lookup returned no batch response; preserving the previous group snapshot'
@@ -99,7 +104,7 @@ function Set-CIPPDBCacheIntunePolicies {
         $SuccessfulPolicyTypes = 0
         $SuccessfulReportTypes = 0
         foreach ($PolicyType in $PolicyTypes) {
-            $Result = $PolicyResults | Where-Object { $_.id -eq $PolicyType.Type } | Select-Object -First 1
+            $Result = $ResultById[[string]$PolicyType.Type]
             if (-not $Result) {
                 & $AddWarning "No Graph batch response was returned for $($PolicyType.Type); preserving the previous cache"
                 continue
@@ -129,7 +134,7 @@ function Set-CIPPDBCacheIntunePolicies {
 
                 if ($PolicyType.CacheType -eq 'IntuneDeviceConfigurations') {
                     foreach ($Policy in $Policies) {
-                        if (@($Policy.omaSettings | Where-Object { $_.secretReferenceValueId }).Count -gt 0) {
+                        if (@($Policy.omaSettings).Where({ $_.secretReferenceValueId }).Count -gt 0) {
                             try {
                                 $null = Get-CIPPOmaSettingDecryptedValue -DeviceConfiguration $Policy -DeviceConfigurationId $Policy.id -TenantFilter $TenantFilter
                             } catch {
@@ -144,13 +149,18 @@ function Set-CIPPDBCacheIntunePolicies {
                 # remains identical to the live endpoint and does not use this fan-out.
                 if ($PolicyType.FetchAssignments -and $Policies.Count -gt 0) {
                     $BaseUri = ($PolicyType.Uri -split '\?')[0]
-                    $AssignmentRequests = @($Policies | ForEach-Object {
+                    $AssignmentRequests = @(foreach ($Policy in $Policies) {
                             [PSCustomObject]@{
-                                id     = $_.id
+                                id     = $Policy.id
                                 method = 'GET'
-                                url    = "$BaseUri/$($_.id)/assignments"
+                                url    = "$BaseUri/$($Policy.id)/assignments"
                             }
                         })
+                    $PolicyById = @{}
+                    foreach ($Policy in $Policies) {
+                        $PolicyKey = [string]$Policy.id
+                        if (-not $PolicyById.ContainsKey($PolicyKey)) { $PolicyById[$PolicyKey] = $Policy }
+                    }
 
                     try {
                         $AssignmentResults = @(New-GraphBulkRequest -Requests $AssignmentRequests -tenantid $TenantFilter)
@@ -163,10 +173,10 @@ function Set-CIPPDBCacheIntunePolicies {
                                 continue
                             }
 
-                            $Policy = $Policies | Where-Object { $_.id -eq $AssignResult.id } | Select-Object -First 1
+                            $Policy = $PolicyById[[string]$AssignResult.id]
                             if ($Policy) {
                                 $Assignments = @($AssignResult.body.value)
-                                $Policy | Add-Member -NotePropertyName assignments -NotePropertyValue $Assignments -Force
+                                $Policy.PSObject.Properties.Remove('assignments'); $Policy.PSObject.Properties.Add([psnoteproperty]::new('assignments', $Assignments))
                             }
                         }
                     } catch {
@@ -182,34 +192,115 @@ function Set-CIPPDBCacheIntunePolicies {
 
                 if ($PolicyType.FetchDeviceStatuses -and $Policies.Count -gt 0) {
                     $BaseUri = ($PolicyType.Uri -split '\?')[0]
-                    $DeviceStatusRequests = @($Policies | ForEach-Object {
+                    $DeviceStatusRequests = @(foreach ($Policy in $Policies) {
                             [PSCustomObject]@{
-                                id     = $_.id
+                                id     = $Policy.id
                                 method = 'GET'
-                                url    = "$BaseUri/$($_.id)/deviceStatuses?`$top=999"
+                                url    = "$BaseUri/$($Policy.id)/deviceStatuses?`$top=999"
                             }
                         })
 
-                    try {
-                        $DeviceStatusResults = @(New-GraphBulkRequest -Requests $DeviceStatusRequests -tenantid $TenantFilter)
-                        foreach ($StatusResult in $DeviceStatusResults) {
-                            if ($null -eq $StatusResult.status) {
-                                & $AddWarning "No HTTP status was returned while fetching device statuses for $($PolicyType.Type) policy $($StatusResult.id)"
-                                continue
-                            } elseif ([int]$StatusResult.status -lt 200 -or [int]$StatusResult.status -ge 300) {
-                                & $AddWarning "Failed to fetch device statuses for $($PolicyType.Type) policy $($StatusResult.id): HTTP $($StatusResult.status)"
-                                continue
-                            }
+                    # One $batch worth of policies at a time, so only those policies' statuses are held
+                    for ($Chunk = 0; $Chunk -lt $DeviceStatusRequests.Count; $Chunk += 20) {
+                        $DeviceStatusResults = $null
+                        try {
+                            $DeviceStatusResults = @(New-GraphBulkRequest -Requests @($DeviceStatusRequests[$Chunk..([Math]::Min($Chunk + 19, $DeviceStatusRequests.Count - 1))]) -tenantid $TenantFilter)
+                            foreach ($StatusResult in $DeviceStatusResults) {
+                                if ($null -eq $StatusResult.status) {
+                                    & $AddWarning "No HTTP status was returned while fetching device statuses for $($PolicyType.Type) policy $($StatusResult.id)"
+                                    continue
+                                } elseif ([int]$StatusResult.status -lt 200 -or [int]$StatusResult.status -ge 300) {
+                                    & $AddWarning "Failed to fetch device statuses for $($PolicyType.Type) policy $($StatusResult.id): HTTP $($StatusResult.status)"
+                                    continue
+                                }
 
-                            $Data = @($StatusResult.body.value)
-                            if ($Data.Count -gt 0) {
-                                $StatusType = "$($PolicyType.CacheType)_$($StatusResult.id)"
-                                Add-CIPPDbItem -TenantFilter $TenantFilter -Type $StatusType -Data $Data
-                                Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "Cached $($Data.Count) device statuses for policy ID $($StatusResult.id)" -sev Debug
+                                $Data = @($StatusResult.body.value)
+                                if ($Data.Count -gt 0) {
+                                    $StatusType = "$($PolicyType.CacheType)_$($StatusResult.id)"
+                                    Add-CIPPDbItem -TenantFilter $TenantFilter -Type $StatusType -Data $Data
+                                    Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "Cached $($Data.Count) device statuses for policy ID $($StatusResult.id)" -sev Debug
+                                }
+                            }
+                        } catch {
+                            & $AddWarning "Failed to fetch device statuses for $($PolicyType.Type): $($_.Exception.Message)"
+                        }
+                    }
+                }
+
+                if ($PolicyType.Type -eq 'ConfigurationPolicies' -and $Policies.Count -gt 0) {
+                    $ReportUri = '/deviceManagement/reports/getConfigurationPolicyDevicesReport'
+                    $ReportTypeFilter = Get-CIPPIntunePolicyReportTypeFilter
+                    # Selecting a _loc column fails the request; selecting its base column returns both
+                    $ReportColumns = @('IntuneDeviceId', 'DeviceName', 'UPN', 'UserId', 'ReportStatus', 'UnifiedPolicyPlatformType', 'PspdpuLastModifiedTimeUtc')
+                    $ReportPageSize = 500
+                    $ReportRequests = @(foreach ($Policy in $Policies) {
+                            @{
+                                id      = $Policy.id
+                                method  = 'POST'
+                                url     = $ReportUri
+                                headers = @{ 'Content-Type' = 'application/json' }
+                                body    = @{
+                                    top     = $ReportPageSize
+                                    skip    = 0
+                                    select  = $ReportColumns
+                                    orderBy = @()
+                                    search  = ''
+                                    filter  = "($ReportTypeFilter) and (PolicyId eq '$($Policy.id)')"
+                                }
+                            }
+                        })
+
+                    for ($Chunk = 0; $Chunk -lt $ReportRequests.Count; $Chunk += 20) {
+                        $ReportResults = $null
+                        try {
+                            $ReportResults = @(New-GraphBulkRequest -Requests @($ReportRequests[$Chunk..([Math]::Min($Chunk + 19, $ReportRequests.Count - 1))]) -tenantid $TenantFilter)
+                        } catch {
+                            & $AddWarning "Failed to fetch device reports for $($PolicyType.Type): $($_.Exception.Message)"
+                            continue
+                        }
+                        foreach ($ReportResult in $ReportResults) {
+                            try {
+                                if ($null -eq $ReportResult.status) { throw 'no HTTP status was returned' }
+                                # Report actions answer application/octet-stream, so $batch returns their bodies (errors too) base64-encoded
+                                $Page = if ($ReportResult.body -is [string]) {
+                                    [CIPP.CippJson]::ConvertFromJson([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($ReportResult.body)))
+                                } else {
+                                    $ReportResult.body
+                                }
+                                if ([int]$ReportResult.status -lt 200 -or [int]$ReportResult.status -ge 300) {
+                                    throw "HTTP $($ReportResult.status) - $($Page.error.message ?? 'Unknown Graph error')"
+                                }
+
+                                $ReportRows = if (@($Page.Values).Count -lt [int]$Page.TotalRowCount) {
+                                    Get-CIPPIntuneReportRows -TenantFilter $TenantFilter -Uri "https://graph.microsoft.com/beta$ReportUri" -Filter "($ReportTypeFilter) and (PolicyId eq '$($ReportResult.id)')" -Select $ReportColumns -OrderBy @() -PageSize $ReportPageSize
+                                } else {
+                                    $Columns = @($Page.Schema.Column)
+                                    foreach ($Values in $Page.Values) {
+                                        $Row = @{}
+                                        for ($Index = 0; $Index -lt $Columns.Count; $Index++) { $Row[$Columns[$Index]] = $Values[$Index] }
+                                        $Row
+                                    }
+                                }
+
+                                # The setting search parses "<device id>|<device name>|<user>" from the row key
+                                $DeviceRows = @(foreach ($Row in $ReportRows) {
+                                        $UserKey = if ($Row.UserId) { $Row.UserId } else { $Row.UPN }
+                                        [PSCustomObject]@{
+                                            id                            = "$($Row.IntuneDeviceId)|$($Row.DeviceName)|$UserKey"
+                                            IntuneDeviceId                = $Row.IntuneDeviceId
+                                            DeviceName                    = $Row.DeviceName
+                                            UPN                           = $Row.UPN
+                                            ReportStatus                  = $Row.ReportStatus
+                                            ReportStatus_loc              = $Row.ReportStatus_loc
+                                            UnifiedPolicyPlatformType_loc = $Row.UnifiedPolicyPlatformType_loc
+                                            PspdpuLastModifiedTimeUtc     = $Row.PspdpuLastModifiedTimeUtc
+                                        }
+                                    })
+                                Add-CIPPDbItem -TenantFilter $TenantFilter -Type "IntuneConfigurationPolicyDevices_$($ReportResult.id)" -Data $DeviceRows -AddCount -ClearOnEmpty
+                            } catch {
+                                & $AddWarning "Failed to fetch the device report for $($PolicyType.Type) policy $($ReportResult.id): $($_.Exception.Message)"
                             }
                         }
-                    } catch {
-                        & $AddWarning "Failed to fetch device statuses for $($PolicyType.Type): $($_.Exception.Message)"
                     }
                 }
             } catch {

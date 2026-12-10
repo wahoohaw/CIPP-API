@@ -1,68 +1,93 @@
 function Invoke-ListLogs {
     <#
     .FUNCTIONALITY
-        Entrypoint,AnyTenant
+        Entrypoint,AnyTenant,TenantGroup
     .ROLE
-        CIPP.Core.Read
+        CIPP.Logs.Read
     .DESCRIPTION
-        Lists CIPP platform audit logs with filtering by severity, date range, tenant, and user. Supports listing available log categories.
+        Lists CIPP platform audit logs with filtering by severity, date range, tenant, and user. Supports listing available log categories and fetching a single entry. Log lists are always paged: each response is { Results, Metadata }, and Metadata.nextLink is passed back as nextLink for the next page. Pass Search to filter rows by a case-insensitive substring of the log Message. Pass summaryOnly=true (or countsOnly=true) to get per-API and per-severity counts across the requested range with the heavy LogData dropped, instead of the full rows.
     #>
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
     $Table = Get-CIPPTable
     $TzId = if ($env:CIPP_TIMEZONE) { $env:CIPP_TIMEZONE } else { 'UTC' }
+    $LocalNow = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, $TzId)
 
-    $TemplatesTable = Get-CIPPTable -tablename 'templates'
-    $Templates = Get-CIPPAzDataTableEntity @TemplatesTable
+    function Get-LogStandardInfo {
+        param($Row, $Templates)
+        if (-not $Row.StandardTemplateId) { return @{} }
+        $Standard = ($Templates | Where-Object { $_.RowKey -eq $Row.StandardTemplateId }).JSON | ConvertFrom-Json
 
-    $ReturnedLog = if ($Request.Query.ListLogs) {
-        Get-AzDataTableEntity @Table -Property PartitionKey | Sort-Object -Unique PartitionKey | Select-Object PartitionKey | ForEach-Object {
+        $StandardInfo = @{
+            Template = $Standard.templateName
+            Standard = $Row.Standard
+        }
+
+        if ($Row.IntuneTemplateId) {
+            $IntuneTemplate = ($Templates | Where-Object { $_.RowKey -eq $Row.IntuneTemplateId }).JSON | ConvertFrom-Json
+            $StandardInfo.IntunePolicy = $IntuneTemplate.displayName
+        }
+        if ($Row.ConditionalAccessTemplateId) {
+            $ConditionalAccessTemplate = ($Templates | Where-Object { $_.RowKey -eq $Row.ConditionalAccessTemplateId }).JSON | ConvertFrom-Json
+            $StandardInfo.ConditionalAccessPolicy = $ConditionalAccessTemplate.displayName
+        }
+        return $StandardInfo
+    }
+
+    if ($Request.Query.ListLogs) {
+        $ReturnedLog = Get-CIPPAzDataTableEntity @Table -Property PartitionKey | Sort-Object -Unique PartitionKey | Select-Object PartitionKey | ForEach-Object {
             @{
                 value = $_.PartitionKey
                 label = $_.PartitionKey
             }
         }
-    } elseif ($Request.Query.logentryid) {
-        # Return single log entry by RowKey
-        $LocalNow = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, $TzId)
-        $DateFilter = ConvertTo-CIPPODataFilterValue -Value ($Request.Query.DateFilter ?? $LocalNow.ToString('yyyyMMdd')) -Type Date
-        $SafeLogEntryId = ConvertTo-CIPPODataFilterValue -Value $Request.Query.logentryid -Type Guid
-        $Filter = "RowKey eq '{0}' and PartitionKey eq '{1}'" -f $SafeLogEntryId, $DateFilter
+        return [HttpResponseContext]@{
+            StatusCode = [HttpStatusCode]::OK
+            Body       = @($ReturnedLog)
+        }
+    }
+
+    if ($Request.Query.logentryid) {
+        # Return single log entry by RowKey. RowKeys are either legacy GUIDs or the
+        # inverted-ticks format Write-LogMessage writes; both use only hex digits and hyphens.
+        $LogEntryId = [string]$Request.Query.logentryid
+        if ($LogEntryId -notmatch '^[0-9a-fA-F-]{1,64}$') {
+            throw "Invalid log entry id format: '$LogEntryId'"
+        }
+        $DateFilter = if ($Request.Query.DateFilter) {
+            ConvertTo-CIPPODataFilterValue -Value $Request.Query.DateFilter -Type Date
+        } elseif ($LogEntryId -match '^(?<Inverted>\d{19})-') {
+            # New-format RowKeys embed the write time, so links without a dateFilter (e.g. from
+            # the API logs drawer) resolve regardless of which day the entry was written.
+            try {
+                $Ticks = [DateTime]::MaxValue.Ticks - [long]$Matches.Inverted
+                [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::new($Ticks, [DateTimeKind]::Utc), $TzId).ToString('yyyyMMdd')
+            } catch {
+                $LocalNow.ToString('yyyyMMdd')
+            }
+        } else {
+            $LocalNow.ToString('yyyyMMdd')
+        }
+        $Filter = "RowKey eq '{0}' and PartitionKey eq '{1}'" -f (ConvertTo-CIPPODataFilterValue -Value $LogEntryId), (ConvertTo-CIPPODataFilterValue -Value $DateFilter)
         $AllowedTenants = Test-CIPPAccess -Request $Request -TenantList
-        Write-Host "Getting single log entry for RowKey: $($Request.Query.logentryid)"
+        Write-Information "Getting single log entry for RowKey: $LogEntryId"
 
-        $Row = Get-AzDataTableEntity @Table -Filter $Filter
+        $Row = Get-CIPPAzDataTableEntity @Table -Filter $Filter
 
-        if ($Row) {
+        $ReturnedLog = if ($Row) {
             if ($AllowedTenants -notcontains 'AllTenants') {
                 $TenantList = Get-Tenants -IncludeErrors | Where-Object { $_.customerId -in $AllowedTenants }
             }
 
             if ($AllowedTenants -contains 'AllTenants' -or ($AllowedTenants -notcontains 'AllTenants' -and ($TenantList.defaultDomainName -contains $Row.Tenant -or $Row.Tenant -eq 'CIPP' -or $TenantList.customerId -contains $Row.TenantId -or $TenantList.initialDomainName -contains $Row.Tenant)) ) {
-                if ($Row.StandardTemplateId) {
-                    $Standard = ($Templates | Where-Object { $_.RowKey -eq $Row.StandardTemplateId }).JSON | ConvertFrom-Json
-
-                    $StandardInfo = @{
-                        Template = $Standard.templateName
-                        Standard = $Row.Standard
-                    }
-
-                    if ($Row.IntuneTemplateId) {
-                        $IntuneTemplate = ($Templates | Where-Object { $_.RowKey -eq $Row.IntuneTemplateId }).JSON | ConvertFrom-Json
-                        $StandardInfo.IntunePolicy = $IntuneTemplate.displayName
-                    }
-                    if ($Row.ConditionalAccessTemplateId) {
-                        $ConditionalAccessTemplate = ($Templates | Where-Object { $_.RowKey -eq $Row.ConditionalAccessTemplateId }).JSON | ConvertFrom-Json
-                        $StandardInfo.ConditionalAccessPolicy = $ConditionalAccessTemplate.displayName
-                    }
-
-                } else {
-                    $StandardInfo = @{}
-                }
-
-                $LogData = if ($Row.LogData -and (Test-Json -Json $Row.LogData -ErrorAction SilentlyContinue)) {
-                    $Row.LogData | ConvertFrom-Json
-                } else { $Row.LogData }
+                $StandardInfo = if ($Row.StandardTemplateId) {
+                    $TemplatesTable = Get-CIPPTable -tablename 'templates'
+                    $Templates = Get-CIPPAzDataTableEntity @TemplatesTable
+                    Get-LogStandardInfo -Row $Row -Templates $Templates
+                } else { @{} }
+                $LogData = if ($Row.LogData) { try { [CIPP.CippJson]::ConvertFromJson($Row.LogData) } catch { $Row.LogData } } else { $Row.LogData }
+                # Same record shape as the list paths below, except the log entry page reads
+                # the template info as 'Standard' rather than 'StandardInfo'.
                 [PSCustomObject]@{
                     DateTime   = $Row.Timestamp
                     Tenant     = $Row.Tenant
@@ -84,118 +109,236 @@ function Invoke-ListLogs {
                 }
             }
         }
+        return [HttpResponseContext]@{
+            StatusCode = [HttpStatusCode]::OK
+            Body       = @($ReturnedLog)
+        }
+    }
+
+    # When true, the Severity/User/Tenant/API/IP/AppId/StartDate/EndDate query filters are applied; otherwise the current day is returned unfiltered.
+    if ($Request.Query.Filter -eq $true) {
+        $LogLevel = if ($Request.Query.Severity) { ($Request.Query.Severity).split(',') } else { 'Info', 'Warn', 'Warning', 'Error', 'Critical', 'Alert' }
+        # The UI's Warning option sends 'Warn'; rows are logged as either spelling
+        if ($LogLevel -contains 'Warn') { $LogLevel = @($LogLevel) + 'Warning' | Select-Object -Unique }
+        $Username = $Request.Query.User ?? '*'
+        $TenantFilter = $Request.Query.Tenant
+        $ApiFilter = $Request.Query.API
+        $IpFilter = $Request.Query.IP
+        $AppIdFilter = $Request.Query.AppId
+        $StandardFilter = $Request.Query.StandardTemplateId
+        $ScheduledTaskFilter = $Request.Query.ScheduledTaskId
+        $BaselineRunFilter = $Request.Query.BaselineRunId
+        $StartDateRaw = $Request.Query.StartDate ?? $Request.Query.DateFilter
+        $EndDateRaw = $Request.Query.EndDate ?? $Request.Query.DateFilter
     } else {
-        if ($request.Query.Filter -eq $true) {
-            $LogLevel = if ($Request.Query.Severity) { ($Request.query.Severity).split(',') } else { 'Info', 'Warn', 'Warning', 'Error', 'Critical', 'Alert' }
-            $PartitionKey = $Request.Query.DateFilter
-            $username = $Request.Query.User ?? '*'
-            $TenantFilter = $Request.Query.Tenant
-            $ApiFilter = $Request.Query.API
-            $StandardFilter = $Request.Query.StandardTemplateId
-            $ScheduledTaskFilter = $Request.Query.ScheduledTaskId
-            $BaselineRunFilter = $Request.Query.BaselineRunId
+        $LogLevel = 'Info', 'Warn', 'Warning', 'Error', 'Critical', 'Alert'
+        $Username = '*'
+        $TenantFilter = $null
+        $ApiFilter = $null
+        $IpFilter = $null
+        $AppIdFilter = $null
+        $StandardFilter = $null
+        $ScheduledTaskFilter = $null
+        $BaselineRunFilter = $null
+        $StartDateRaw = $null
+        $EndDateRaw = $null
+    }
 
-            $StartDate = if ($Request.Query.StartDate ?? $Request.Query.DateFilter) { ConvertTo-CIPPODataFilterValue -Value ($Request.Query.StartDate ?? $Request.Query.DateFilter) -Type Date } else { $null }
-            $EndDate = if ($Request.Query.EndDate ?? $Request.Query.DateFilter) { ConvertTo-CIPPODataFilterValue -Value ($Request.Query.EndDate ?? $Request.Query.DateFilter) -Type Date } else { $null }
+    $StartDate = if ($StartDateRaw) { ConvertTo-CIPPODataFilterValue -Value $StartDateRaw -Type Date } else { $null }
+    $EndDate = if ($EndDateRaw) { ConvertTo-CIPPODataFilterValue -Value $EndDateRaw -Type Date } else { $null }
 
-            if ($StartDate -and $EndDate) {
-                $Filter = "PartitionKey ge '$StartDate' and PartitionKey le '$EndDate'"
-            } elseif ($StartDate) {
-                $Filter = "PartitionKey eq '{0}'" -f $StartDate
-            } else {
-                $Filter = "PartitionKey eq '{0}'" -f [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, $TzId).ToString('yyyyMMdd')
+    # Days=N widens a filtered query to the last N calendar days (in the instance timezone),
+    # so the scoped drawers still show a run that finished last night. Ignored when dates are given.
+    $Days = if ($Request.Query.Filter -eq $true) { $Request.Query.Days -as [int] } else { 0 }
+    if (-not $StartDate -and -not $EndDate -and $Days -gt 0) {
+        $StartDate = $LocalNow.Date.AddDays(-([Math]::Min($Days, 90) - 1)).ToString('yyyyMMdd')
+        $EndDate = $LocalNow.ToString('yyyyMMdd')
+    }
+
+    # Severity stays client-side: Azurite/Azure Table OData has been unreliable
+    # on long OR chains. Per-partition row counts are small enough that this is fine.
+    $ServerSideFilter = [System.Collections.Generic.List[string]]::new()
+    if ($StandardFilter) {
+        $SafeStd = ConvertTo-CIPPODataFilterValue -Value $StandardFilter -Type Guid
+        $ServerSideFilter.Add("StandardTemplateId eq '$SafeStd'")
+    }
+    if ($ScheduledTaskFilter) {
+        $SafeSched = ConvertTo-CIPPODataFilterValue -Value $ScheduledTaskFilter -Type Guid
+        $ServerSideFilter.Add("ScheduledTaskId eq '$SafeSched'")
+    }
+    if ($BaselineRunFilter) {
+        $SafeRun = ConvertTo-CIPPODataFilterValue -Value $BaselineRunFilter -Type Guid
+        $ServerSideFilter.Add("BaselineRunId eq '$SafeRun'")
+    }
+
+    $AllowedTenants = Test-CIPPAccess -Request $Request -TenantList
+    if ($AllowedTenants -notcontains 'AllTenants') {
+        $TenantList = Get-Tenants -IncludeErrors | Where-Object { $_.customerId -in $AllowedTenants }
+    }
+
+    # Templates are only needed to resolve StandardInfo names, and only the scheduled-task
+    # view renders those - skip the extra table read everywhere else.
+    $Templates = if ($ScheduledTaskFilter) {
+        $TemplatesTable = Get-CIPPTable -tablename 'templates'
+        Get-CIPPAzDataTableEntity @TemplatesTable
+    } else { $null }
+
+    # Free-text search over the log Message (case-insensitive literal substring). Applied client-side
+    # per partition alongside the other row filters, and independent of the Filter flag.
+    $SearchFilter = $Request.Query.Search
+
+    # The row-level filters that cannot (or should not) go into the table query.
+    $RowFilter = {
+        $_.Severity -in $LogLevel -and
+        ($Username -eq '*' -or $_.Username -like $Username) -and
+        ([string]::IsNullOrEmpty($TenantFilter) -or $TenantFilter -eq 'AllTenants' -or $_.Tenant -like "*$TenantFilter*" -or $_.TenantID -eq $TenantFilter) -and
+        ([string]::IsNullOrEmpty($ApiFilter) -or $_.API -match "$ApiFilter") -and
+        # IP is a literal substring (an address may be stored with a port); AppId is an exact match.
+        ([string]::IsNullOrEmpty($IpFilter) -or "$($_.IP)".IndexOf($IpFilter, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and
+        ([string]::IsNullOrEmpty($AppIdFilter) -or "$($_.AppId)" -eq $AppIdFilter) -and
+        ([string]::IsNullOrEmpty($SearchFilter) -or $_.Message -match [regex]::Escape($SearchFilter)) -and
+        ($AllowedTenants -contains 'AllTenants' -or $TenantList.defaultDomainName -contains $_.Tenant -or $_.Tenant -eq 'CIPP' -or $TenantList.customerId -contains $_.TenantId)
+    }
+
+    # summaryOnly/countsOnly: return per-API and per-severity counts for the matching rows across the
+    # requested date range, dropping the (often huge) LogData payloads entirely. Ignores pagination.
+    $CountsOnly = ($Request.Query.summaryOnly -eq $true) -or ($Request.Query.countsOnly -eq $true)
+    if ($CountsOnly) {
+        if ($StartDate -and $EndDate) {
+            $Filter = "PartitionKey ge '$StartDate' and PartitionKey le '$EndDate'"
+        } elseif ($StartDate) {
+            $Filter = "PartitionKey eq '{0}'" -f $StartDate
+        } else {
+            $Filter = "PartitionKey eq '{0}'" -f $LocalNow.ToString('yyyyMMdd')
+        }
+        foreach ($Clause in $ServerSideFilter) { $Filter = "$Filter and $Clause" }
+
+        $Total = 0
+        $ApiCounts = @{}
+        $SeverityCounts = @{}
+        # The split markers keep large rows reassembled, so a row whose Severity landed on a part row still counts once.
+        Get-CIPPAzDataTableEntity @Table -Filter $Filter -Stream -Property PartitionKey, RowKey, OriginalEntityId, PartIndex, Severity, Username, Tenant, TenantID, API, IP, AppId, Message | ForEach-Object {
+            if (& $RowFilter) {
+                $Total++
+                $ApiCounts["$($_.API)"]++
+                $SeverityCounts["$($_.Severity)"]++
+            }
+        }
+        $ByApi = @($ApiCounts.GetEnumerator() | Sort-Object -Property Value -Descending | ForEach-Object {
+                [PSCustomObject]@{ API = $_.Key; Count = $_.Value }
+            })
+        $BySeverity = @($SeverityCounts.GetEnumerator() | Sort-Object -Property Value -Descending | ForEach-Object {
+                [PSCustomObject]@{ Severity = $_.Key; Count = $_.Value }
+            })
+        return [HttpResponseContext]@{
+            StatusCode = [HttpStatusCode]::OK
+            Body       = [PSCustomObject]@{
+                Total      = $Total
+                ByAPI      = $ByApi
+                BySeverity = $BySeverity
+            }
+        }
+    }
+
+    # Always one page per request plus a continuation token in Metadata.nextLink, which the
+    # caller passes back as nextLink to fetch the next page. Pages walk the requested date
+    # range newest-day-first and, within a day, in RowKey order (newest-first for entries
+    # written with the inverted-ticks RowKey scheme).
+    $PageSize = 2000
+    # Rows to return per page, clamped between 50 and 5000. Defaults to 2000.
+    if ($Request.Query.PageSize -as [int]) {
+        $PageSize = [Math]::Min([Math]::Max([int]$Request.Query.PageSize, 50), 5000)
+    }
+    # Bound the table round trips a single request can make, so a filter that matches
+    # nothing across many partitions returns a short (possibly empty) page with a
+    # nextLink instead of scanning until the gateway times out.
+    $MaxQueries = 10
+
+    $ParseDay = {
+        param($Value)
+        # ConvertTo-CIPPODataFilterValue has already validated the shape; normalize
+        # yyyy-MM-dd / ISO datetime forms down to a date.
+        [datetime]::ParseExact(($Value -replace '-', '').Substring(0, 8), 'yyyyMMdd', [cultureinfo]::InvariantCulture)
+    }
+    $EndDay = if ($EndDate) { & $ParseDay $EndDate } elseif ($StartDate) { & $ParseDay $StartDate } else { $LocalNow.Date }
+    $StartDay = if ($StartDate) { & $ParseDay $StartDate } else { $EndDay }
+    if (($EndDay - $StartDay).TotalDays -gt 366) { $StartDay = $EndDay.AddDays(-366) }
+
+    $CursorDay = $EndDay
+    $LastRowKey = $null
+    # Continuation token from the previous page's Metadata.nextLink; opaque to callers.
+    if ($Request.Query.nextLink) {
+        $TokenParts = ([string]$Request.Query.nextLink).Split('|', 2)
+        $CursorDay = [datetime]::ParseExact($TokenParts[0], 'yyyyMMdd', [cultureinfo]::InvariantCulture)
+        if ($CursorDay -gt $EndDay) { $CursorDay = $EndDay }
+        if ($TokenParts.Count -eq 2 -and $TokenParts[1]) {
+            $LastRowKey = $TokenParts[1]
+        }
+    }
+
+    $Rows = [System.Collections.Generic.List[object]]::new()
+    $Queries = 0
+    $Exhausted = $CursorDay -lt $StartDay
+    while (-not $Exhausted -and $Queries -lt $MaxQueries -and $Rows.Count -lt $PageSize) {
+        $Filter = "PartitionKey eq '{0}'" -f $CursorDay.ToString('yyyyMMdd')
+        if ($LastRowKey) {
+            $SafeRowKey = ConvertTo-CIPPODataFilterValue -Value $LastRowKey -Type String
+            # '~' sorts after every character valid in these RowKeys, so this resumes
+            # strictly after the last returned entity including any of its '-partN'
+            # split-entity continuation rows.
+            $Filter = "$Filter and RowKey gt '$SafeRowKey~'"
+        }
+        foreach ($Clause in $ServerSideFilter) { $Filter = "$Filter and $Clause" }
+
+        $Chunk = @(Get-CIPPAzDataTableEntity @Table -Filter $Filter -First $PageSize)
+        $Queries++
+        if ($Chunk.Count -gt 0) {
+            $LastRowKey = $Chunk[-1].RowKey
+            foreach ($Row in $Chunk.Where($RowFilter)) {
+                $StandardInfo = if ($ScheduledTaskFilter) { Get-LogStandardInfo -Row $Row -Templates $Templates } else { @{} }
+                $LogData = if ($Row.LogData) { try { [CIPP.CippJson]::ConvertFromJson($Row.LogData) } catch { $Row.LogData } } else { $Row.LogData }
+                $Rows.Add([PSCustomObject]@{
+                        DateTime     = $Row.Timestamp
+                        Tenant       = $Row.Tenant
+                        API          = $Row.API
+                        Message      = $Row.Message
+                        User         = $Row.Username
+                        Severity     = $Row.Severity
+                        LogData      = $LogData
+                        TenantID     = if ($null -ne $Row.TenantID) {
+                            $Row.TenantID
+                        } else {
+                            'None'
+                        }
+                        AppId        = $Row.AppId
+                        IP           = $Row.IP
+                        RowKey       = $Row.RowKey
+                        StandardInfo = $StandardInfo
+                        DateFilter   = $Row.PartitionKey
+                    })
             }
         } else {
-            $LogLevel = 'Info', 'Warn', 'Warning', 'Error', 'Critical', 'Alert'
-            $PartitionKey = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, $TzId).ToString('yyyyMMdd')
-            $username = '*'
-            $TenantFilter = $null
-            $ApiFilter = $null
-            $StandardFilter = $null
-            $ScheduledTaskFilter = $null
-            $BaselineRunFilter = $null
-            $Filter = "PartitionKey eq '{0}'" -f $PartitionKey
+            # -First counts physical rows before split-entity reassembly, so a short
+            # chunk does not prove the partition is drained; only an empty one does.
+            $CursorDay = $CursorDay.AddDays(-1)
+            $LastRowKey = $null
+            if ($CursorDay -lt $StartDay) { $Exhausted = $true }
         }
-
-        # Severity stays client-side: Azurite/Azure Table OData has been unreliable
-        # on long OR chains. Per-partition row counts are small enough that this is fine.
-        if ($StandardFilter) {
-            $SafeStd = ConvertTo-CIPPODataFilterValue -Value $StandardFilter -Type Guid
-            $Filter = "$Filter and StandardTemplateId eq '$SafeStd'"
-        }
-        if ($ScheduledTaskFilter) {
-            $SafeSched = ConvertTo-CIPPODataFilterValue -Value $ScheduledTaskFilter -Type Guid
-            $Filter = "$Filter and ScheduledTaskId eq '$SafeSched'"
-        }
-        if ($BaselineRunFilter) {
-            $SafeRun = ConvertTo-CIPPODataFilterValue -Value $BaselineRunFilter -Type Guid
-            $Filter = "$Filter and BaselineRunId eq '$SafeRun'"
-        }
-
-        $AllowedTenants = Test-CIPPAccess -Request $Request -TenantList
-        Write-Host "Getting logs for filter: $Filter, LogLevel: $LogLevel, Username: $username"
-
-        if ($AllowedTenants -notcontains 'AllTenants') {
-            $TenantList = Get-Tenants -IncludeErrors | Where-Object { $_.customerId -in $AllowedTenants }
-        }
-
-        $ReturnedLog = Get-AzDataTableEntity @Table -Filter $Filter | Where-Object {
-            $_.Severity -in $LogLevel -and
-            ($username -eq '*' -or $_.Username -like $username) -and
-            ([string]::IsNullOrEmpty($TenantFilter) -or $TenantFilter -eq 'AllTenants' -or $_.Tenant -like "*$TenantFilter*" -or $_.TenantID -eq $TenantFilter) -and
-            ([string]::IsNullOrEmpty($ApiFilter) -or $_.API -match "$ApiFilter") -and
-            ($AllowedTenants -contains 'AllTenants' -or $TenantList.defaultDomainName -contains $_.Tenant -or $_.Tenant -eq 'CIPP' -or $TenantList.customerId -contains $_.TenantId)
-        } | ForEach-Object {
-            $Row = $_
-            if ($ScheduledTaskFilter -and $Row.StandardTemplateId) {
-                $Standard = ($Templates | Where-Object { $_.RowKey -eq $Row.StandardTemplateId }).JSON | ConvertFrom-Json
-
-                $StandardInfo = @{
-                    Template = $Standard.templateName
-                    Standard = $Row.Standard
-                }
-
-                if ($Row.IntuneTemplateId) {
-                    $IntuneTemplate = ($Templates | Where-Object { $_.RowKey -eq $Row.IntuneTemplateId }).JSON | ConvertFrom-Json
-                    $StandardInfo.IntunePolicy = $IntuneTemplate.displayName
-                }
-                if ($Row.ConditionalAccessTemplateId) {
-                    $ConditionalAccessTemplate = ($Templates | Where-Object { $_.RowKey -eq $Row.ConditionalAccessTemplateId }).JSON | ConvertFrom-Json
-                    $StandardInfo.ConditionalAccessPolicy = $ConditionalAccessTemplate.displayName
-                }
-            } else {
-                $StandardInfo = @{}
-            }
-
-            $LogData = if ($Row.LogData -and (Test-Json -Json $Row.LogData -ErrorAction SilentlyContinue)) {
-                $Row.LogData | ConvertFrom-Json
-            } else { $Row.LogData }
-            [PSCustomObject]@{
-                DateTime     = $Row.Timestamp
-                Tenant       = $Row.Tenant
-                API          = $Row.API
-                Message      = $Row.Message
-                User         = $Row.Username
-                Severity     = $Row.Severity
-                LogData      = $LogData
-                TenantID     = if ($null -ne $Row.TenantID) {
-                    $Row.TenantID
-                } else {
-                    'None'
-                }
-                AppId        = $Row.AppId
-                IP           = $Row.IP
-                RowKey       = $Row.RowKey
-                StandardInfo = $StandardInfo
-                DateFilter   = $Row.PartitionKey
-            }
-        }
-        $ReturnedLog
     }
 
+    $Metadata = @{}
+    if (-not $Exhausted) {
+        $Metadata.nextLink = '{0}|{1}' -f $CursorDay.ToString('yyyyMMdd'), $LastRowKey
+    }
     return [HttpResponseContext]@{
         StatusCode = [HttpStatusCode]::OK
-        Body       = @($ReturnedLog | Sort-Object -Property DateTime -Descending)
+        Body       = [PSCustomObject]@{
+            # Walk order is already newest-first for inverted-ticks RowKeys, and more
+            # truthful than re-sorting on the table Timestamp, which jitters at ms
+            # granularity for near-simultaneous writes. Rows from pre-scheme GUID-keyed
+            # partitions arrive unordered; the logs table sorts by DateTime client-side.
+            Results  = @($Rows)
+            Metadata = $Metadata
+        }
     }
-
 }

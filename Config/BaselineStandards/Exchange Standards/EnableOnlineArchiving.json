@@ -14,14 +14,13 @@
   "impactColour": "info",
   "addedDate": "2024-01-20",
   "powershellEquivalent": "Enable-Mailbox -Archive $true",
-  "appliesToTest": [
-    "SMB1001_3_1"
-  ],
+  "appliesToTest": [],
   "recommendedBy": [],
   "requiredCapabilities": [
     "EXCHANGE_S_STANDARD",
     "EXCHANGE_S_ENTERPRISE",
     "EXCHANGE_S_STANDARD_GOV",
+    "EXCHANGE_S_DESKLESS",
     "EXCHANGE_S_ENTERPRISE_GOV",
     "EXCHANGE_LITE"
   ],

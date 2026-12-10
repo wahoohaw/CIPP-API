@@ -3,24 +3,25 @@ function Set-CIPPDBCacheIntuneAppProtectionPolicies {
     param(
         [Parameter(Mandatory = $true)]
         [string]$TenantFilter,
-        [string]$QueueId
+        [string]$QueueId,
+        [switch]$SkipGroupSnapshot
     )
 
     try {
         $TestResult = Test-CIPPStandardLicense -StandardName 'IntuneAppProtectionPoliciesCache' -TenantFilter $TenantFilter -Preset Intune -SkipLog
         if ($TestResult -eq $false) {
             Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message 'Tenant does not have Intune license, skipping app protection policies cache' -sev Debug
+            # A license skip is still a completed collection: record authoritative empty sets for
+            # every type this collector writes so collect-on-miss does not re-run it forever.
+            Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppProtectionManagedAppPolicies' -Data @() -AddCount -ClearOnEmpty
+            Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppProtectionMobileAppConfigurations' -Data @() -AddCount -ClearOnEmpty
             return
         }
 
         Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message 'Caching Intune app protection and app configuration policies' -sev Debug
+        if (-not $SkipGroupSnapshot) { Set-CIPPDBCacheIntunePolicyGroups -TenantFilter $TenantFilter }
 
         $BulkRequests = @(
-            @{
-                id     = 'Groups'
-                method = 'GET'
-                url    = '/groups?$top=999&$select=id,displayName'
-            }
             @{
                 id     = 'ManagedAppPolicies'
                 method = 'GET'
@@ -39,14 +40,13 @@ function Set-CIPPDBCacheIntuneAppProtectionPolicies {
         # treats a fresh empty cache as authoritative (baseline drift detection).
         $GetChecked = {
             param($Results, $Id)
-            $Result = $Results | Where-Object { $_.id -eq $Id } | Select-Object -First 1
+            $Result = $Results.Where({ $_.id -eq $Id }, 'First')[0]
             if (-not $Result -or $null -eq $Result.status -or [int]$Result.status -lt 200 -or [int]$Result.status -ge 300) {
                 $GraphError = $Result.body.error.message ?? $Result.body.message ?? 'no batch response'
                 throw "Graph request '$Id' failed (HTTP $($Result.status)): $GraphError - preserving the previous cache"
             }
             @($Result.body.value)
         }
-        $Groups = & $GetChecked $BulkResults 'Groups'
         $ManagedAppPolicies = & $GetChecked $BulkResults 'ManagedAppPolicies'
         $MobileAppConfigs = & $GetChecked $BulkResults 'MobileAppConfigurations'
 
@@ -62,11 +62,13 @@ function Set-CIPPDBCacheIntuneAppProtectionPolicies {
                     'targetedManagedAppConfiguration' { 'targetedManagedAppConfigurations' }
                     default { $null }
                 }
+                # Target apps feed the template drift compare; WIP policies have no apps property.
+                $Expand = if ($type -eq 'mdmWindowsInformationProtectionPolicy') { 'assignments' } else { 'assignments,apps' }
                 if ($urlSegment) {
                     @{
                         id     = $type
                         method = 'GET'
-                        url    = "/deviceAppManagement/${urlSegment}?`$expand=assignments&`$orderby=displayName"
+                        url    = "/deviceAppManagement/${urlSegment}?`$expand=$Expand&`$orderby=displayName"
                     }
                 }
             }
@@ -86,9 +88,8 @@ function Set-CIPPDBCacheIntuneAppProtectionPolicies {
             }
         }
 
-        Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppProtectionPolicyGroups' -Data @($Groups) -AddCount
-        Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppProtectionManagedAppPolicies' -Data @($ManagedAppPoliciesWithAssignments) -AddCount
-        Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppProtectionMobileAppConfigurations' -Data @($MobileAppConfigs) -AddCount
+        Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppProtectionManagedAppPolicies' -Data @($ManagedAppPoliciesWithAssignments) -AddCount -ClearOnEmpty
+        Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppProtectionMobileAppConfigurations' -Data @($MobileAppConfigs) -AddCount -ClearOnEmpty
 
         $TotalCount = (($ManagedAppPoliciesWithAssignments | Measure-Object).Count + ($MobileAppConfigs | Measure-Object).Count)
         Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "Cached $TotalCount app protection/configuration policies" -sev Debug

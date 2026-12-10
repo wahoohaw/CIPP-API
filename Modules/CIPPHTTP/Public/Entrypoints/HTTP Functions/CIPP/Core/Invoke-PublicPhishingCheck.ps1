@@ -10,10 +10,10 @@ function Invoke-PublicPhishingCheck {
     #this has been switched to the external free service by cyberdrain at clone.cipp.app due to extreme numbers of executions if selfhosted.
     param($Request, $TriggerMetadata)
 
-    $Tenant = Get-Tenants -TenantFilter $Request.body.TenantId
+    $Tenant = (Get-CIPPTenantLookup)[[string]$Request.body.TenantId]
 
     if ($Request.body.Cloned -and $Tenant.customerId -eq $Request.body.TenantId) {
-        Write-AlertMessage -message $Request.body.AlertMessage -sev 'Alert' -tenant $Request.body.TenantId
+        Write-AlertMessage -message $Request.body.AlertMessage -tenant $Request.body.TenantId
     } elseif ($Request.Body.source -and $Tenant) {
         $table = Get-CIPPTable -tablename CheckExtensionAlerts
         $Message = "Alert received from $($Request.Body.source) for $($Request.body.TenantId)"
@@ -34,7 +34,8 @@ function Invoke-PublicPhishingCheck {
             rawBody                  = "$($Request.body | ConvertTo-Json)"
         }
         $null = Add-CIPPAzDataTableEntity @table -Entity $TableBody -Force
-        Write-AlertTrace -cmdletName 'CheckExtentionAlert' -tenantFilter $Tenant.defaultDomainName -data $TableBody
+        # One event per call: append it without resolving earlier reports.
+        Write-AlertTrace -cmdletName 'CheckExtentionAlert' -tenantFilter $Tenant.defaultDomainName -data $TableBody -Append
         #Write-AlertMessage -message $Message -sev 'Alert' -tenant $Tenant.customerId -LogData $Request.body
     }
 

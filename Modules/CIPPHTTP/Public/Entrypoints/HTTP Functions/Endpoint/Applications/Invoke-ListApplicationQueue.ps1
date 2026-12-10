@@ -12,8 +12,8 @@ Function Invoke-ListApplicationQueue {
     $Table = Get-CippTable -tablename 'apps'
     $QueuedApps = (Get-CIPPAzDataTableEntity @Table)
 
-    $CurrentApps = foreach ($QueueFile in $QueuedApps) {
-        Write-Host $QueueFile
+    $CurrentApps = @(foreach ($QueueFile in $QueuedApps) {
+        Write-Information $QueueFile
         $ApplicationFile = $QueueFile.JSON | ConvertFrom-Json -Depth 10
         [PSCustomObject]@{
             tenantName      = $ApplicationFile.tenant
@@ -23,7 +23,7 @@ Function Invoke-ListApplicationQueue {
             id              = $($QueueFile.RowKey)
             status          = $($QueueFile.status)
         }
-    }
+    }) | Select-CippAllowedTenantData -TenantProperty tenantName
 
 
     return ([HttpResponseContext]@{

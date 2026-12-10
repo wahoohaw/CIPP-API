@@ -22,9 +22,10 @@ Function Invoke-ExecMaintenanceScripts {
             '##SUBSCRIPTION##'  = Get-CIPPAzFunctionAppSubId
             '##TOKENIP##'       = $AccessTokenDetails.IPAddress
         }
-    } catch { Write-Host $_.Exception.Message }
+    } catch { Write-Information $_.Exception.Message }
     #$ReplacementStrings | Format-Table
 
+    $StatusCode = [HttpStatusCode]::OK
     try {
         $ScriptFile = $Request.Query.ScriptFile
 
@@ -40,6 +41,7 @@ Function Invoke-ExecMaintenanceScripts {
             }
             $Body = @{ ScriptFiles = @($ScriptOptions) }
         } elseif (!(Get-ChildItem (Join-Path $env:CIPPRootPath "ExecMaintenanceScripts\Scripts\$Filename") -ErrorAction SilentlyContinue)) {
+            $StatusCode = [HttpStatusCode]::NotFound
             $Body = @{ Status = 'Script does not exist' }
         } else {
             $Script = Get-Content -Raw (Join-Path $env:CIPPRootPath "ExecMaintenanceScripts\Scripts\$Filename")
@@ -60,18 +62,20 @@ Function Invoke-ExecMaintenanceScripts {
                 }
                 Add-CIPPAzDataTableEntity @Table -Entity $MaintenanceScriptRow -Force
 
+                Write-LogMessage -headers $Request.Headers -API $APIName -tenant 'Global' -message "Created one-time maintenance script link for $Filename" -Sev 'Info'
                 $Body = @{ Link = "/api/PublicScripts?guid=$LinkGuid" }
             } else {
                 $Body = @{ ScriptContent = $ScriptContent }
             }
         }
     } catch {
-        Write-LogMessage -headers $Request.Headers -API $APINAME -tenant $($tenantfilter) -message "Failed to retrieve maintenance scripts. Error: $($_.Exception.Message)" -Sev 'Error'
+        Write-LogMessage -headers $Request.Headers -API $APINAME -tenant 'Global' -message "Failed to retrieve maintenance scripts. Error: $($_.Exception.Message)" -Sev 'Error'
+        $StatusCode = [HttpStatusCode]::InternalServerError
         $Body = @{Status = "Failed to retrieve maintenance scripts $($_.Exception.Message)" }
     }
 
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = $StatusCode
             Body       = $Body
         })
 

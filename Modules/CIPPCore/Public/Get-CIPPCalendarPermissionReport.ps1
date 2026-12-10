@@ -27,23 +27,25 @@ function Get-CIPPCalendarPermissionReport {
         [string]$TenantFilter,
 
         [Parameter(Mandatory = $false)]
-        [switch]$ByUser
+        [switch]$ByUser,
+
+        # Rows already read by the AllTenants path, keyed by cache type
+        [Parameter(DontShow = $true)]
+        [hashtable]$DbItems
     )
 
     try {
         # Handle AllTenants
         if ($TenantFilter -eq 'AllTenants') {
             # Get all tenants that have calendar data
-            $AllCalendarItems = Get-CIPPDbItem -TenantFilter 'allTenants' -Type 'CalendarPermissions'
-            $Tenants = @($AllCalendarItems | Where-Object { $_.RowKey -ne 'CalendarPermissions-Count' } | Select-Object -ExpandProperty PartitionKey -Unique)
-
-            $TenantList = Get-Tenants -IncludeErrors
-            $Tenants = $Tenants | Where-Object { $TenantList.defaultDomainName -contains $_ }
+            $ItemsByTenant = Get-CIPPDbItem -TenantFilter 'allTenants' -Type 'CalendarPermissions' -ByTenant
 
             $AllResults = [System.Collections.Generic.List[PSCustomObject]]::new()
-            foreach ($Tenant in $Tenants) {
+            foreach ($Tenant in @($ItemsByTenant.Keys)) {
+                # Hand each tenant its rows and drop them here so they can be freed once processed
+                $TenantItems = $ItemsByTenant[$Tenant]; $ItemsByTenant[$Tenant] = $null
                 try {
-                    $TenantResults = Get-CIPPCalendarPermissionReport -TenantFilter $Tenant -ByUser:$ByUser
+                    $TenantResults = Get-CIPPCalendarPermissionReport -TenantFilter $Tenant -DbItems @{ CalendarPermissions = $TenantItems } -ByUser:$ByUser
                     foreach ($Result in $TenantResults) {
                         # Add Tenant property to each result
                         $Result | Add-Member -NotePropertyName 'Tenant' -NotePropertyValue $Tenant -Force
@@ -86,7 +88,7 @@ function Get-CIPPCalendarPermissionReport {
         }
 
         # Get calendar permissions from reporting DB
-        $PermissionItems = Get-CIPPDbItem -TenantFilter $TenantFilter -Type 'CalendarPermissions'
+        $PermissionItems = $(if ($DbItems) { $DbItems['CalendarPermissions']; Get-CIPPDbItem -TenantFilter $TenantFilter -Type 'CalendarPermissions' -CountsOnly } else { Get-CIPPDbItem -TenantFilter $TenantFilter -Type 'CalendarPermissions' })
         if (-not $PermissionItems) {
             throw 'No calendar permission data found in reporting database. Run a scan first.'
         }
@@ -134,6 +136,19 @@ function Get-CIPPCalendarPermissionReport {
                 continue
             }
 
+            # Exchange names internal grantees by display name and external shares by address; a calendar
+            # shared with a consumer address is held by 'ExchangePublishedUser.<address>'
+            $User = [string]$Permission.User
+            $AccessScope = 'Internal'
+            $ExternalAddress = $null
+            if ($User -like 'ExchangePublishedUser.*') {
+                $AccessScope = 'External (published link)'
+                $ExternalAddress = $User.Substring(22)
+            } elseif ($User -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+                $AccessScope = 'External'
+                $ExternalAddress = $User
+            }
+
             $AllPermissions.Add([PSCustomObject]@{
                     MailboxUPN         = if ($Mailbox.UPN) { $Mailbox.UPN } elseif ($Mailbox.primarySmtpAddress) { $Mailbox.primarySmtpAddress } else { $MailboxIdentifier }
                     MailboxDisplayName = $Mailbox.displayName
@@ -142,6 +157,8 @@ function Get-CIPPCalendarPermissionReport {
                     UserKey            = if ($Permission.User -match '@') { $Permission.User.ToLower() } else { $Permission.User }
                     AccessRights       = ($Permission.AccessRights -join ', ')
                     FolderName         = $Permission.FolderName
+                    AccessScope        = $AccessScope
+                    ExternalAddress    = $ExternalAddress
                 })
         }
 
@@ -190,6 +207,8 @@ function Get-CIPPCalendarPermissionReport {
                 [PSCustomObject]@{
                     User                     = $UserDisplay
                     UserMailboxType          = $UserMailboxType
+                    AccessScope              = $_.Group[0].AccessScope
+                    ExternalAddress          = $_.Group[0].ExternalAddress
                     CalendarCount            = $_.Count
                     Permissions              = $PermissionDetails
                     Tenant                   = $TenantFilter
@@ -204,11 +223,15 @@ function Get-CIPPCalendarPermissionReport {
                 $CalendarInfo = $_.Group[0]
 
                 # Build detailed permissions list with user and access rights
-                $PermissionDetails = @($_.Group | ForEach-Object {
+                $SharedExternally = $false
+                $PermissionDetails = @(foreach ($Grant in $_.Group) {
+                        if ($Grant.AccessScope -ne 'Internal') { $SharedExternally = $true }
                         [PSCustomObject]@{
-                            User         = $_.User
-                            AccessRights = $_.AccessRights
-                            FolderName   = $_.FolderName
+                            User            = $Grant.User
+                            AccessScope     = $Grant.AccessScope
+                            ExternalAddress = $Grant.ExternalAddress
+                            AccessRights    = $Grant.AccessRights
+                            FolderName      = $Grant.FolderName
                         }
                     })
 
@@ -217,6 +240,7 @@ function Get-CIPPCalendarPermissionReport {
                     CalendarDisplayName      = $CalendarInfo.MailboxDisplayName
                     CalendarType             = $CalendarInfo.MailboxType
                     FolderName               = $CalendarInfo.FolderName
+                    SharedExternally         = $SharedExternally
                     PermissionCount          = $_.Count
                     Permissions              = $PermissionDetails
                     Tenant                   = $TenantFilter

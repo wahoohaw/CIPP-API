@@ -115,18 +115,33 @@ Describe 'Remove-CIPPGroups' {
             Should -Invoke New-GraphBulkRequest -Times 1 -Exactly -ParameterFilter { $Requests[0].method -eq 'DELETE' }
         }
 
-        It 'removes a distribution list membership through Exchange, addressed by display name' {
+        It 'removes a distribution list membership through Exchange, addressed by group ID' {
             Set-Groups -Groups @(New-Group -Id 'group-dl' -DisplayName 'All Office' -MailEnabled $true)
 
             $Result = Remove-CIPPGroups -Username 'sseck@contoso.com' -TenantFilter 'contoso.com'
 
             Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter {
                 $cmdletArray[0].CmdletInput.CmdletName -eq 'Remove-DistributionGroupMember' -and
-                $cmdletArray[0].CmdletInput.Parameters.Identity -eq 'All Office' -and
+                $cmdletArray[0].CmdletInput.Parameters.Identity -eq 'group-dl' -and
                 $cmdletArray[0].CmdletInput.Parameters.Member -eq 'user-guid' -and
                 $cmdletArray[0].CmdletInput.Parameters.BypassSecurityGroupManagerCheck -eq $true
             }
             $Result | Should -Contain 'Successfully removed sseck@contoso.com from group All Office'
+        }
+
+        It 'addresses two distribution lists that share a display name by their own IDs' {
+            Set-Groups -Groups @(
+                New-Group -Id 'group-dl-1' -DisplayName 'All Office' -MailEnabled $true
+                New-Group -Id 'group-dl-2' -DisplayName 'All Office' -MailEnabled $true
+            )
+
+            $null = Remove-CIPPGroups -Username 'sseck@contoso.com' -TenantFilter 'contoso.com'
+
+            Should -Invoke New-ExoBulkRequest -Times 1 -Exactly -ParameterFilter {
+                $cmdletArray.Count -eq 2 -and
+                $cmdletArray[0].CmdletInput.Parameters.Identity -eq 'group-dl-1' -and
+                $cmdletArray[1].CmdletInput.Parameters.Identity -eq 'group-dl-2'
+            }
         }
 
         It 'splits a mixed membership set across both APIs' {
@@ -156,22 +171,25 @@ Describe 'Remove-CIPPGroups' {
             $Result | Should -Contain "Skipping removal of sseck@contoso.com from group 'SG-LIC-M365' because it has assigned licenses. This group will be handled during the license removal step."
         }
 
-        It 'reports a dynamic group as unremovable' {
+        It 'skips a dynamic group without reporting an error' {
             Set-Groups -Groups @(New-Group -Id 'group-dyn' -DisplayName 'Dynamic All' -MembershipRule 'user.department -eq "Sales"')
 
             $Result = Remove-CIPPGroups -Username 'sseck@contoso.com' -TenantFilter 'contoso.com'
 
             Should -Invoke New-GraphBulkRequest -Times 0 -Exactly -ParameterFilter { $Requests[0].method -eq 'DELETE' }
-            $Result | Should -Contain "Error: Could not remove sseck@contoso.com from group 'Dynamic All' because it is a Dynamic Group."
+            $Result | Should -Contain "Skipped removing sseck@contoso.com from group 'Dynamic All' because it is a Dynamic Group. Its membership rule will remove the user."
+            # Offboarding grades a step failed on any line starting Error/Failed.
+            @($Result | Where-Object { $_ -match '^\s*(Error|Failed)\b' }) | Should -BeNullOrEmpty
         }
 
-        It 'reports an AD-synced group as unremovable' {
+        It 'skips an AD-synced group without reporting an error' {
             Set-Groups -Groups @(New-Group -Id 'group-ad' -DisplayName 'Synced Group' -OnPremisesSyncEnabled $true)
 
             $Result = Remove-CIPPGroups -Username 'sseck@contoso.com' -TenantFilter 'contoso.com'
 
             Should -Invoke New-GraphBulkRequest -Times 0 -Exactly -ParameterFilter { $Requests[0].method -eq 'DELETE' }
-            $Result | Should -Contain "Error: Could not remove sseck@contoso.com from group 'Synced Group' because it is synced with Active Directory."
+            $Result | Should -Contain "Skipped removing sseck@contoso.com from group 'Synced Group' because it is synced with Active Directory. Remove the membership on-premises."
+            @($Result | Where-Object { $_ -match '^\s*(Error|Failed)\b' }) | Should -BeNullOrEmpty
         }
 
         It 'still removes the removable groups alongside the skipped ones' {
@@ -207,7 +225,7 @@ Describe 'Remove-CIPPGroups' {
 
             $Result = Remove-CIPPGroups -Username 'sseck@contoso.com' -TenantFilter 'contoso.com'
 
-            $Result | Should -Contain "Could not remove sseck@contoso.com from group 'All-Users': Insufficient privileges. This is likely because it's a Dynamic Group or synced with Active Directory"
+            $Result | Should -Contain "Failed to remove sseck@contoso.com from group 'All-Users': Insufficient privileges"
         }
 
         It 'reports an Exchange removal error against the group it belongs to' {
@@ -220,7 +238,7 @@ Describe 'Remove-CIPPGroups' {
 
             $Result = Remove-CIPPGroups -Username 'sseck@contoso.com' -TenantFilter 'contoso.com'
 
-            $Result | Should -Contain 'Could not remove sseck@contoso.com from All Office: The user is not a member of the group.'
+            $Result | Should -Contain 'Failed to remove sseck@contoso.com from All Office: The user is not a member of the group.'
         }
 
         It 'does not claim success for the other groups when one Exchange removal fails' {
@@ -242,7 +260,7 @@ Describe 'Remove-CIPPGroups' {
 
             $Result = Remove-CIPPGroups -Username 'sseck@contoso.com' -TenantFilter 'contoso.com'
 
-            $Result | Should -Contain 'Could not remove sseck@contoso.com from All Office: The user is not a member of the group.'
+            $Result | Should -Contain 'Failed to remove sseck@contoso.com from All Office: The user is not a member of the group.'
             $Result | Should -Contain 'Successfully removed sseck@contoso.com from group IEQ-Team'
         }
 

@@ -10,6 +10,7 @@ BeforeAll {
     function New-GraphPostRequest {
         param($tenantid, $Uri, $Type, $Body, $ContentType, $AsApp)
         $script:lastBody = $Body
+        $script:lastUri = $Uri
     }
     function Write-LogMessage { param($headers, $API, $tenant, $message, $sev, $LogData) }
     function Get-CippException { param($Exception) $Exception }
@@ -20,7 +21,36 @@ BeforeAll {
 Describe 'Set-CIPPAuthenticationPolicy' {
     BeforeEach {
         $script:lastBody = $null
+        $script:lastUri = $null
         $script:mockCurrentInfo = $null
+    }
+
+    It 'targets an external authentication method (GUID id) to the given groups' {
+        # External methods (Duo, Okta, ...) are keyed by configuration GUID, not a built-in name
+        $script:mockCurrentInfo = [pscustomobject]@{
+            '@odata.type' = '#microsoft.graph.externalAuthenticationMethodConfiguration'
+            id            = '68801234-aaaa-bbbb-cccc-1234567896ea'
+            displayName   = 'Cisco Duo'
+            state         = 'enabled'
+            appId         = '11111111-2222-3333-4444-555555555555'
+            includeTargets = @()
+        }
+
+        $Result = Set-CIPPAuthenticationPolicy -Tenant 'contoso.onmicrosoft.com' -AuthenticationMethodId '68801234-aaaa-bbbb-cccc-1234567896ea' `
+            -Enabled $true -GroupIds @('group-a', 'group-b')
+
+        $script:lastUri | Should -BeLike '*/authenticationMethodConfigurations/68801234-aaaa-bbbb-cccc-1234567896ea'
+        $body = $script:lastBody | ConvertFrom-Json
+        $body.state | Should -Be 'enabled'
+        $body.'@odata.type' | Should -Be '#microsoft.graph.externalAuthenticationMethodConfiguration'
+        @($body.includeTargets).id | Should -Be @('group-a', 'group-b')
+        $Result | Should -BeLike "*external method 'Cisco Duo'*"
+    }
+
+    It 'rejects an id that is neither a built-in method name nor a GUID' {
+        { Set-CIPPAuthenticationPolicy -Tenant 'contoso.onmicrosoft.com' -AuthenticationMethodId 'NotAMethod' -Enabled $true } |
+            Should -Throw -ExpectedMessage '*not a built-in authentication method name*'
+        $script:lastBody | Should -BeNullOrEmpty
     }
 
     It 'writes Temporary Access Pass sub-settings to the PATCH body' {
@@ -155,6 +185,20 @@ Describe 'Set-CIPPAuthenticationPolicy' {
         @($body.excludeTargets).Count | Should -Be 0
     }
 
+    It 'writes exclude targets for methods other than Email' {
+        $script:mockCurrentInfo = [pscustomobject]@{
+            state          = 'disabled'
+            excludeTargets = @()
+        }
+
+        Set-CIPPAuthenticationPolicy -Tenant 'contoso.onmicrosoft.com' -AuthenticationMethodId 'softwareOath' `
+            -Enabled $true -ExcludeGroupIds @('admins')
+
+        $body = $script:lastBody | ConvertFrom-Json
+        $body.excludeTargets[0].id | Should -Be 'admins'
+        $body.excludeTargets[0].targetType | Should -Be 'group'
+    }
+
     It 'writes the Voice isOfficePhoneAllowed setting to the PATCH body' {
         $script:mockCurrentInfo = [pscustomobject]@{
             state               = 'disabled'
@@ -166,5 +210,58 @@ Describe 'Set-CIPPAuthenticationPolicy' {
 
         $body = $script:lastBody | ConvertFrom-Json
         $body.isOfficePhoneAllowed | Should -Be $true
+    }
+
+    It 'writes the Password change-after-secure-sign-in setting to the PATCH body' {
+        $script:mockCurrentInfo = [pscustomobject]@{
+            id                                   = 'Password'
+            state                                = 'enabled'
+            allowPasswordChangeAfterSecureSignIn = $false
+        }
+
+        Set-CIPPAuthenticationPolicy -Tenant 'contoso.onmicrosoft.com' -AuthenticationMethodId 'Password' `
+            -Enabled $true -PasswordAllowChangeAfterSecureSignIn $true
+
+        $script:lastUri | Should -BeLike '*authenticationMethodConfigurations/Password'
+        $body = $script:lastBody | ConvertFrom-Json
+        $body.allowPasswordChangeAfterSecureSignIn | Should -Be $true
+        $body.PSObject.Properties['state'] | Should -BeNullOrEmpty
+    }
+
+    It 'adds the Password setting when the tenant does not return the preview property yet' {
+        $script:mockCurrentInfo = [pscustomobject]@{ id = 'Password'; state = 'enabled' }
+
+        Set-CIPPAuthenticationPolicy -Tenant 'contoso.onmicrosoft.com' -AuthenticationMethodId 'Password' `
+            -Enabled $true -PasswordAllowChangeAfterSecureSignIn $true
+
+        ($script:lastBody | ConvertFrom-Json).allowPasswordChangeAfterSecureSignIn | Should -Be $true
+    }
+
+    It 'never changes the state of the Password method, even when asked to disable it' {
+        # A "Disable Policy" click or a stray Enabled = $false from a standard must not be able
+        # to switch passwords off for the tenant.
+        $script:mockCurrentInfo = [pscustomobject]@{
+            id                                   = 'Password'
+            state                                = 'enabled'
+            allowPasswordChangeAfterSecureSignIn = $true
+        }
+
+        $Result = Set-CIPPAuthenticationPolicy -Tenant 'contoso.onmicrosoft.com' -AuthenticationMethodId 'Password' -Enabled $false
+
+        $body = $script:lastBody | ConvertFrom-Json
+        $body.PSObject.Properties['state'] | Should -BeNullOrEmpty
+        $body.allowPasswordChangeAfterSecureSignIn | Should -Be $true
+        $Result | Should -Match 'state to unchanged'
+    }
+
+    It 'never writes include or exclude targets on the Password method' {
+        $script:mockCurrentInfo = [pscustomobject]@{ id = 'Password'; state = 'enabled'; allowPasswordChangeAfterSecureSignIn = $false }
+
+        Set-CIPPAuthenticationPolicy -Tenant 'contoso.onmicrosoft.com' -AuthenticationMethodId 'Password' `
+            -Enabled $true -GroupIds @('group-a') -ExcludeGroupIds @('group-b')
+
+        $body = $script:lastBody | ConvertFrom-Json
+        $body.PSObject.Properties['includeTargets'] | Should -BeNullOrEmpty
+        $body.PSObject.Properties['excludeTargets'] | Should -BeNullOrEmpty
     }
 }

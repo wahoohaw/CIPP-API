@@ -13,9 +13,26 @@ function Invoke-ListUserMailboxDetails {
     $TenantFilter = $Request.Query.tenantFilter
     $UserID = $Request.Query.UserID
     $UserMail = $Request.Query.userMail
-    Write-Host "TenantFilter: $TenantFilter"
-    Write-Host "UserID: $UserID"
-    Write-Host "UserMail: $UserMail"
+    if (-not $UserID) {
+        # Without a user every cmdlet below runs against every mailbox in the tenant
+        return ([HttpResponseContext]@{ StatusCode = [HttpStatusCode]::BadRequest; Body = @{ Results = 'UserID is required' } })
+    }
+
+    # Archive size and item count are the slow part of the mailbox detail (Get-MailboxStatistics
+    # -Archive). Set-CIPPDBCacheMailboxes already caches both per mailbox, keyed by the Entra object
+    # id, so when the reporting DB has a row for this user we read them from there and drop that
+    # cmdlet from the bulk request; only fall back to the live call when there is no cached row.
+    $CachedMailbox = $null
+    try {
+        $ReportingTable = Get-CIPPTable -TableName 'CippReportingDB'
+        $CachedEntity = Get-CIPPAzDataTableEntity @ReportingTable -Filter "PartitionKey eq '$(ConvertTo-CIPPODataFilterValue -Value $TenantFilter)' and RowKey eq 'Mailboxes-$(ConvertTo-CIPPODataFilterValue -Value $UserID)'"
+        if ($CachedEntity.Data) {
+            $CachedMailbox = $CachedEntity.Data | ConvertFrom-Json
+        }
+    } catch {
+        $CachedMailbox = $null
+    }
+    $UseCachedArchiveStats = $null -ne $CachedMailbox
 
     try {
         $Requests = @(
@@ -24,46 +41,62 @@ function Invoke-ListUserMailboxDetails {
                     CmdletName = 'Get-Mailbox'
                     Parameters = @{ Identity = $UserID }
                 }
-            },
+            }
             @{
                 CmdletInput = @{
                     CmdletName = 'Get-MailboxPermission'
                     Parameters = @{ Identity = $UserID }
                 }
-            },
+            }
             @{
                 CmdletInput = @{
                     CmdletName = 'Get-CASMailbox'
                     Parameters = @{ Identity = $UserID }
                 }
-            },
+            }
             @{
                 CmdletInput = @{
                     CmdletName = 'Get-OrganizationConfig'
                 }
-            },
-            @{
-                CmdletInput = @{
-                    CmdletName = 'Get-MailboxStatistics'
-                    Parameters = @{ Identity = $UserID; Archive = $true }
+            }
+            # Only fetch archive statistics live when the reporting DB has no cached copy.
+            if (-not $UseCachedArchiveStats) {
+                @{
+                    CmdletInput = @{
+                        CmdletName = 'Get-MailboxStatistics'
+                        Parameters = @{ Identity = $UserID; Archive = $true }
+                    }
                 }
-            },
+            }
             @{
                 CmdletInput = @{
                     CmdletName = 'Get-BlockedSenderAddress'
                     Parameters = @{ SenderAddress = $UserMail }
                 }
-            },
+            }
             @{
                 CmdletInput = @{
                     CmdletName = 'Get-RecipientPermission'
                     Parameters = @{ Identity = $UserID }
                 }
             }
+            @{
+                CmdletInput = @{
+                    CmdletName = 'Get-FocusedInbox'
+                    Parameters = @{ Identity = $UserID }
+                }
+            }
+            @{
+                CmdletInput = @{
+                    CmdletName = 'Get-MailboxMessageConfiguration'
+                    Parameters = @{ Identity = $UserID }
+                }
+            }
         )
         $usernames = New-GraphGetRequest -tenantid $TenantFilter -uri 'https://graph.microsoft.com/beta/users?$select=id,userPrincipalName,displayName,mailNickname&$top=999'
-        $Results = New-ExoBulkRequest -TenantId $TenantFilter -CmdletArray $Requests -returnWithCommand $true -Anchor $username
-        Write-Host "First line of usernames is $($usernames[0] | ConvertTo-Json)"
+        # Exchange runs a $batch's cmdlets one after another; one per batch, in parallel, takes ~2 s instead of ~8 s
+        $Results = New-ExoBulkRequest -TenantId $TenantFilter -CmdletArray $Requests -returnWithCommand $true -BatchSize 1 -MaxConcurrency $Requests.Count
+        Write-Information "First line of usernames is $($usernames[0] | ConvertTo-Json)"
 
         # Assign variables from $Results
         $MailboxDetailedRequest = $Results.'Get-Mailbox'
@@ -73,8 +106,12 @@ function Invoke-ListUserMailboxDetails {
         $ArchiveSizeRequest = $Results.'Get-MailboxStatistics'
         $BlockedSender = $Results.'Get-BlockedSenderAddress'
         $PermsRequest2 = $Results.'Get-RecipientPermission'
+        $FocusedInboxRequest = $Results.'Get-FocusedInbox'
+        $MessageConfigRequest = $Results.'Get-MailboxMessageConfiguration'
 
-        $StatsRequest = New-GraphGetRequest -uri "https://outlook.office365.com/adminapi/beta/$($TenantFilter)/Mailbox('$($UserID)')/Exchange.GetMailboxStatistics()" -Tenantid $TenantFilter -scope ExchangeOnline -noPagination $true
+        # Without routing to the mailbox's server this call takes ~16 s; the anchor routes only, the object id still selects the mailbox
+        $Anchor = @{ 'X-AnchorMailbox' = "Oid:$UserID@$((Get-Tenants -TenantFilter $TenantFilter).customerId)" }
+        $StatsRequest = New-GraphGetRequest -uri "https://outlook.office365.com/adminapi/beta/$($TenantFilter)/Mailbox('$($UserID)')/Exchange.GetMailboxStatistics()" -Tenantid $TenantFilter -scope ExchangeOnline -noPagination $true -extraHeaders $Anchor
 
 
         # Handle ArchiveEnabled and AutoExpandingArchiveEnabled
@@ -140,6 +177,7 @@ function Invoke-ListUserMailboxDetails {
 
     # Get forwarding address - lazy load contacts only if needed
     $ForwardingAddress = $null
+    $ForwardingContact = $null
     if ($MailboxDetailedRequest.ForwardingSmtpAddress) {
         # External forwarding
         $ForwardingAddress = $MailboxDetailedRequest.ForwardingSmtpAddress -replace '^smtp:', ''
@@ -166,12 +204,13 @@ function Invoke-ListUserMailboxDetails {
                     $escapedAddress = $rawAddress -replace "'", "''"
                     $escapedNickname = $rawAddress -replace "'", "''" -replace ' ', ''
                     $filterQuery = "displayName eq '$escapedAddress' or mailNickname eq '$escapedNickname'"
-                    $contactUri = "https://graph.microsoft.com/beta/contacts?`$filter=$filterQuery&`$select=displayName,mail,mailNickname"
+                    $contactUri = "https://graph.microsoft.com/beta/contacts?`$filter=$filterQuery&`$select=id,displayName,mail,mailNickname"
 
                     $matchedContacts = New-GraphGetRequest -tenantid $TenantFilter -uri $contactUri
 
                     if ($matchedContacts -and $matchedContacts.Count -gt 0) {
                         $ForwardingAddress = $matchedContacts[0].mail
+                        $ForwardingContact = $matchedContacts[0] | Select-Object id, displayName, mail
                     } else {
                         $ForwardingAddress = $rawAddress
                     }
@@ -185,7 +224,6 @@ function Invoke-ListUserMailboxDetails {
     $ProhibitSendQuotaString = $MailboxDetailedRequest.ProhibitSendQuota -split ' '
     $ProhibitSendReceiveQuotaString = $MailboxDetailedRequest.ProhibitSendReceiveQuota -split ' '
     $TotalItemSizeString = $StatsRequest.TotalItemSize -split ' '
-    $TotalArchiveItemSizeString = (Get-ExoOnlineStringBytes -SizeString $ArchiveSizeRequest.TotalItemSize) / 1GB
 
     $ProhibitSendQuota = try { [math]::Round([float]($ProhibitSendQuotaString[0]), 2) } catch { 0 }
     $ProhibitSendReceiveQuota = try { [math]::Round([float]($ProhibitSendReceiveQuotaString[0]), 2) } catch { 0 }
@@ -194,8 +232,15 @@ function Invoke-ListUserMailboxDetails {
     $TotalItemSize = try { [math]::Round([float]($TotalItemSizeString[0]) / $ItemSizeType, 2) } catch { 0 }
 
     if ($ArchiveEnabled -eq $true) {
-        $TotalArchiveItemSize = try { [math]::Round([float]($TotalArchiveItemSizeString[0]), 2) } catch { 0 }
-        $TotalArchiveItemCount = try { [math]::Round($ArchiveSizeRequest.ItemCount, 2) } catch { 0 }
+        if ($UseCachedArchiveStats) {
+            # The reporting DB stores ArchiveSize as a byte count and ArchiveItemCount as an integer.
+            $TotalArchiveItemSize = try { [math]::Round([float]$CachedMailbox.ArchiveSize / 1GB, 2) } catch { 0 }
+            $TotalArchiveItemCount = try { [math]::Round([float]$CachedMailbox.ArchiveItemCount, 2) } catch { 0 }
+        } else {
+            $TotalArchiveItemSizeString = (Get-ExoOnlineStringBytes -SizeString $ArchiveSizeRequest.TotalItemSize) / 1GB
+            $TotalArchiveItemSize = try { [math]::Round([float]($TotalArchiveItemSizeString[0]), 2) } catch { 0 }
+            $TotalArchiveItemCount = try { [math]::Round($ArchiveSizeRequest.ItemCount, 2) } catch { 0 }
+        }
     }
 
     # Parse InPlaceHolds to determine hold types if available
@@ -231,10 +276,26 @@ function Invoke-ListUserMailboxDetails {
         }
     }
 
+    # A null mailbox value inherits the tenant default, read from the cached transport config; a failed lookup stays unknown.
+    $SmtpClientAuthenticationDisabled = $CASRequest.SmtpClientAuthenticationDisabled
+    $SmtpClientAuthenticationInherited = $false
+    if ($null -ne $CASRequest -and $null -ne @($CASRequest)[0].PSObject.Properties['SmtpClientAuthenticationDisabled'] -and $null -eq $SmtpClientAuthenticationDisabled) {
+        try {
+            $CachedTransportConfig = @(New-CIPPDbRequest -TenantFilter $TenantFilter -Type 'ExoTransportConfig')[0]
+            if ($null -ne $CachedTransportConfig.SmtpClientAuthenticationDisabled) {
+                $SmtpClientAuthenticationDisabled = [bool]$CachedTransportConfig.SmtpClientAuthenticationDisabled
+                $SmtpClientAuthenticationInherited = $true
+            }
+        } catch {
+            $SmtpClientAuthenticationDisabled = $null
+        }
+    }
+
     # Build the GraphRequest object
     $GraphRequest = [ordered]@{
         ForwardAndDeliver                = $MailboxDetailedRequest.DeliverToMailboxAndForward
         ForwardingAddress                = $ForwardingAddress
+        ForwardingContact                = $ForwardingContact
         LitigationHold                   = $MailboxDetailedRequest.LitigationHoldEnabled
         RetentionHold                    = $MailboxDetailedRequest.RetentionHoldEnabled
         ComplianceTagHold                = $MailboxDetailedRequest.ComplianceTagHoldApplied
@@ -249,7 +310,8 @@ function Invoke-ListUserMailboxDetails {
         MailboxImapEnabled               = $CASRequest.ImapEnabled
         MailboxPopEnabled                = $CASRequest.PopEnabled
         MailboxActiveSyncEnabled         = $CASRequest.ActiveSyncEnabled
-        SmtpClientAuthenticationDisabled = $CASRequest.SmtpClientAuthenticationDisabled
+        SmtpClientAuthenticationDisabled = $SmtpClientAuthenticationDisabled
+        SmtpClientAuthenticationInherited = $SmtpClientAuthenticationInherited
         Permissions                      = @($ParsedPerms)
         ProhibitSendQuota                = $ProhibitSendQuota
         ProhibitSendReceiveQuota         = $ProhibitSendReceiveQuota
@@ -258,6 +320,20 @@ function Invoke-ListUserMailboxDetails {
         TotalArchiveItemSize             = $TotalArchiveItemSize
         TotalArchiveItemCount            = $TotalArchiveItemCount
         BlockedForSpam                   = $BlockedForSpam
+        FocusedInbox                     = $FocusedInboxRequest.FocusedInboxOn
+        MessageConfiguration             = [PSCustomObject]@{
+            MailSendUndoInterval         = $MessageConfigRequest.MailSendUndoInterval
+            AlwaysShowFrom               = $MessageConfigRequest.AlwaysShowFrom
+            AlwaysShowBcc                = $MessageConfigRequest.AlwaysShowBcc
+            CheckForForgottenAttachments = $MessageConfigRequest.CheckForForgottenAttachments
+            IsReplyAllTheDefaultResponse = $MessageConfigRequest.IsReplyAllTheDefaultResponse
+            DefaultFormat                = $MessageConfigRequest.DefaultFormat
+            ReadReceiptResponse          = $MessageConfigRequest.ReadReceiptResponse
+            LinkPreviewEnabled           = $MessageConfigRequest.LinkPreviewEnabled
+            DefaultFontName              = $MessageConfigRequest.DefaultFontName
+            DefaultFontSize              = $MessageConfigRequest.DefaultFontSize
+            DefaultFontColor             = $MessageConfigRequest.DefaultFontColor
+        }
         ArchiveMailBox                   = $ArchiveEnabled
         AutoExpandingArchive             = $AutoExpandingArchiveEnabled
         AutoExpandingArchiveScope        = $AutoExpandingArchiveScope
@@ -277,6 +353,7 @@ function Invoke-ListUserMailboxDetails {
             HiddenFromAddressListsEnabled,
             ExternalDirectoryObjectId,
             IsDirSynced,
+            IsExchangeCloudManaged,
             MessageCopyForSendOnBehalfEnabled,
             MessageCopyForSentAsEnabled,
             LitigationHoldEnabled,

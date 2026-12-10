@@ -13,6 +13,7 @@
   "requiredCapabilities": [
     "SHAREPOINTWAC",
     "SHAREPOINTSTANDARD",
+    "SHAREPOINTDESKLESS",
     "SHAREPOINTENTERPRISE",
     "SHAREPOINTENTERPRISE_EDU",
     "ONEDRIVE_BASIC",
@@ -33,6 +34,7 @@
   "read": {
     "cacheType": "SPOTenant"
   },
+  "writeTarget": "spoTenant",
   "remediate": {
     "executor": "SPOTenant",
     "properties": {

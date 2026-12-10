@@ -10,14 +10,39 @@ Function Invoke-ListAzureADConnectStatus {
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
     $TenantFilter = $Request.Query.TenantFilter
+    # Optional. Which section to return: 'AzureADConnectSettings' for the sync status and
+    # configuration, or 'AzureADObjectsInError' for objects that failed to sync. Omit to
+    # return both.
     $DataToReturn = $Request.Query.DataToReturn
-    Write-Host "DataToReturn: $DataToReturn"
+
+    switch ($DataToReturn) {
+        'AzureADConnectSettings' { }
+        'AzureADObjectsInError' { }
+        default {
+            if ($DataToReturn) {
+                return ([HttpResponseContext]@{
+                        StatusCode = [HttpStatusCode]::BadRequest
+                        Body       = 'DataToReturn must be AzureADConnectSettings or AzureADObjectsInError'
+                    })
+            }
+        }
+    }
 
     if (($DataToReturn -eq 'AzureADConnectSettings') -or ([string]::IsNullOrEmpty($DataToReturn)) ) {
         $ADConnectStatusGraph = New-GraphGetRequest -uri 'https://graph.microsoft.com/beta/organization' -tenantid $TenantFilter
+        $LastSyncDateTime = $ADConnectStatusGraph.onPremisesLastSyncDateTime
+        # The field name promises hours since the last on-prem sync, but it was returning the raw
+        # timestamp. Compute the actual elapsed hours ($null when the tenant has never synced); the
+        # timestamp itself is still available under lastSyncDateTime and raw.
+        $HoursFromLastSync = if ($LastSyncDateTime) {
+            [math]::Round(((Get-Date).ToUniversalTime() - ([datetime]$LastSyncDateTime).ToUniversalTime()).TotalHours, 2)
+        } else {
+            $null
+        }
         $AzureADConnectSettings = [PSCustomObject]@{
             dirSyncEnabled            = [boolean]$ADConnectStatusGraph.onPremisesSyncEnabled
-            numberOfHoursFromLastSync = $ADConnectStatusGraph.onPremisesLastSyncDateTime
+            numberOfHoursFromLastSync = $HoursFromLastSync
+            lastSyncDateTime          = $LastSyncDateTime
             raw                       = $ADConnectStatusGraph
         }
     }
@@ -37,12 +62,27 @@ Function Invoke-ListAzureADConnectStatus {
         )
 
         $Results = New-GraphBulkRequest -Requests $GraphRequest -tenantid $TenantFilter -verbose
+        # A failed sub-request or later page would otherwise drop objects from the report without a word
+        $FailedTypes = @(foreach ($Result in $Results) {
+                if (($Result.status -as [int]) -lt 200 -or ($Result.status -as [int]) -gt 299) {
+                    '{0}: {1}' -f $Result.id, ($Result.body.error.message ?? "HTTP $($Result.status)")
+                } elseif ($Result.PagingIncomplete) {
+                    '{0}: {1}' -f $Result.id, ($Result.PagingError ?? 'a continuation page failed')
+                }
+            })
+        if ($FailedTypes.Count -gt 0) {
+            return ([HttpResponseContext]@{
+                    StatusCode = [HttpStatusCode]::InternalServerError
+                    Body       = "Failed to read objects in error. $($FailedTypes -join '; ')"
+                })
+        }
         $ObjectsInError = @(
             foreach ($Result in $Results) {
                 $Type = $Result.id -replace 's$' # Remove the 's' from the end of the type name
-                $Result.body.value | ForEach-Object {
-                    if ($null -ne $_.id) {
-                        $_ | Add-Member -NotePropertyName ObjectType -NotePropertyValue $Type -PassThru
+                foreach ($Object in $Result.body.value) {
+                    # Graph returns every object; only those with provisioning errors belong in the report
+                    if ($null -ne $Object.id -and $Object.onPremisesProvisioningErrors) {
+                        $Object | Add-Member -NotePropertyName ObjectType -NotePropertyValue $Type -PassThru
                     }
                 }
             }

@@ -4,8 +4,24 @@ function Push-ExecScheduledCommand {
         Entrypoint
     #>
     param($Item)
+
+    function Write-CippResultLog {
+        param([string]$Prefix, $Value, [int]$MaxItems = 25, [int]$MaxChars = 4096)
+        $Items = @($Value)
+        $ToLog = $Value
+        $Suffix = ''
+        if ($Items.Count -gt $MaxItems) {
+            $ToLog = $Items[0..($MaxItems - 1)]
+            $Suffix = " ...[$($Items.Count) items total, first $MaxItems logged]"
+        }
+        try { $Json = $ToLog | ConvertTo-Json -Depth 10 -Compress } catch { $Json = "$ToLog" }
+        if (-not $Json) { $Json = '' }
+        if ($Json.Length -gt $MaxChars) { $Json = $Json.Substring(0, $MaxChars) + '...[truncated]' }
+        Write-Information "${Prefix}: $Json$Suffix"
+    }
+
     $item = $Item | ConvertTo-Json -Depth 100 | ConvertFrom-Json
-    Write-Information "We are going to be running a scheduled task: $($Item.TaskInfo | ConvertTo-Json -Depth 10)"
+    Write-Information "We are going to be running a scheduled task: $($Item.TaskInfo.Name) ($($Item.TaskInfo.RowKey)), command $($Item.Command), tenant $($Item.TaskInfo.Tenant), recurrence $($Item.TaskInfo.Recurrence), state $($Item.TaskInfo.TaskState)"
 
     # Define orchestrator-based commands that handle their own post-execution and state updates
     $OrchestratorBasedCommands = @('Invoke-CIPPOffboardingJob')
@@ -13,13 +29,16 @@ function Push-ExecScheduledCommand {
     # Initialize AsyncLocal storage for thread-safe per-invocation context
     # Store task id in CIPPCore module-scoped AsyncLocal storage so Write-LogMessage can read it -
     # global vars are unreliable in Azure Functions
-    Set-CippScheduledTaskContext -TaskId $Item.TaskInfo.RowKey
+    $AlertRun = @{}
+    Set-CippScheduledTaskContext -TaskId $Item.TaskInfo.RowKey -AlertReNotify ([string]$Item.TaskInfo.AlertReNotify -eq 'True') -AlertRun $AlertRun -PrivilegedUserRestricted ([string]$Item.TaskInfo.PrivilegedUserRestricted -eq 'True')
 
     # Store action source + creating user identity (from stored headers) for outbound User-Agent attribution
     Set-CippUserAgentContext -Headers $Item.Parameters.Headers -Source 'scheduled-task' -TaskId $Item.TaskInfo.RowKey
 
     $Table = Get-CippTable -tablename 'ScheduledTasks'
     $task = $Item.TaskInfo
+    # Set by Add-CIPPScheduledTask when the creator lacked Identity.PrivilegedUser.ReadWrite.
+    $PrivilegedUserRestricted = [string]$task.PrivilegedUserRestricted -eq 'True'
     $commandParameters = $Item.Parameters | ConvertTo-Json -Depth 10 | ConvertFrom-Json -AsHashtable
 
     # Handle tenant resolution - support both direct tenant and group-expanded tenants
@@ -60,17 +79,11 @@ function Push-ExecScheduledCommand {
     # deadlocked tasks and blocked the orchestrator's stuck-task recovery. ScheduledTime is the
     # single source of truth.
 
-    # One-time task rerun protection based on ExecutedTime (the task's own field, not a cache)
-    if ((!$task.Recurrence -or $task.Recurrence -eq '0') -and $task.ExecutedTime -and !$IsMultiTenantExecution) {
-        $currentUnixTime = [int64](([datetime]::UtcNow) - (Get-Date '1/1/1970')).TotalSeconds
-        $timeSinceExecution = $currentUnixTime - [int64]$task.ExecutedTime
-
-        # If executed within last 15 minutes, skip (likely a duplicate pickup)
-        if ($timeSinceExecution -lt 900) {
-            Write-Information "One-time task $($task.Name) for tenant $Tenant was recently executed ($timeSinceExecution seconds ago). Skipping to prevent duplicate execution."
-            Remove-Variable -Name ScheduledTaskId -Scope Script -ErrorAction SilentlyContinue
-            return
-        }
+    # Each claim stamps ExecutedTime on its dispatch; a newer value on the row means this dispatch was superseded (e.g. a stale Pending reclaim)
+    if (!$IsMultiTenantExecution -and $task.ExecutedTime -and [string]$CurrentTask.ExecutedTime -ne [string]$task.ExecutedTime) {
+        Write-Information "Task $($task.Name) for tenant $Tenant was claimed again after this dispatch. Skipping to prevent duplicate execution."
+        Remove-Variable -Name ScheduledTaskId -Scope Script -ErrorAction SilentlyContinue
+        return
     }
 
     if ($task.Trigger) {
@@ -114,17 +127,12 @@ function Push-ExecScheduledCommand {
             } catch {
                 $ExceptionData = Get-CippException -Exception $_
                 if (!$IsMultiTenantExecution) {
-                    if ($secondsToAdd -gt 0) {
-                        $unixtimeNow = [int64](([datetime]::UtcNow) - (Get-Date '1/1/1970')).TotalSeconds
-                        if ([int64]$task.ScheduledTime -lt ($unixtimeNow - $secondsToAdd)) {
-                            $task.ScheduledTime = $unixtimeNow
-                        }
-                    }
+                    $NextRun = Get-CIPPScheduledTaskNextRun -Recurrence $task.Recurrence -ScheduledTime $task.ScheduledTime
                     $null = Update-AzDataTableEntity -Force @Table -Entity @{
                         PartitionKey  = $task.PartitionKey
                         RowKey        = $task.RowKey
                         Results       = "$($ExceptionData.NormalizedError)"
-                        ScheduledTime = [string]([int64]$task.ScheduledTime + [int64]$secondsToAdd)
+                        ScheduledTime = $NextRun -gt 0 ? [string]$NextRun : [string]$task.ScheduledTime
                         TaskState     = $secondsToAdd -gt 0 ? 'Failed - Planned' : 'Failed'
                     }
                 }
@@ -136,7 +144,7 @@ function Push-ExecScheduledCommand {
             if (-not $DeltaResults.ConditionsMet) {
                 Write-Information "Delta query conditions not met for tenant $Tenant. Skipping execution."
                 # update interval
-                $nextRunUnixTime = [int64]$task.ScheduledTime + [int64]$secondsToAdd
+                $nextRunUnixTime = Get-CIPPScheduledTaskNextRun -Recurrence $task.Recurrence -ScheduledTime $task.ScheduledTime
                 $null = Update-AzDataTableEntity -Force @Table -Entity @{
                     PartitionKey  = $task.PartitionKey
                     RowKey        = $task.RowKey
@@ -151,6 +159,60 @@ function Push-ExecScheduledCommand {
         $IsTriggerTask = $false
     }
 
+    # An alert's catalog entry can set a minimumRunInterval. A task still saved with a shorter recurrence keeps its
+    # schedule, but a run whose slot is sooner than the minimum after this tenant's last completed slot is skipped.
+    # Slots (ScheduledTime) sit on the recurrence grid, so a run picked up late does not push later runs back.
+    $IsAlert = $Item.Command -like 'Get-CIPPAlert*'
+    $MinimumInterval = $null
+    $RunStart = [datetime]::UtcNow
+    $RunSlot = $task.ScheduledTime -as [int64]
+    if ($RunSlot -le 0) { $RunSlot = [datetimeoffset]::new($RunStart).ToUnixTimeSeconds() }
+    if ($IsAlert) {
+        try {
+            $AlertName = $Item.Command -replace '^Get-CIPPAlert', ''
+            $Catalog = Get-Content -Path (Join-Path $env:CIPPRootPath 'Config\alerts.json') -Raw | ConvertFrom-Json
+            $MinimumInterval = $Catalog.Where({ $_.name -eq $AlertName }, 'First')[0].minimumRunInterval
+        } catch {
+            Write-Information "Could not read the alert catalog: $($_.Exception.Message)"
+        }
+    }
+    if ($MinimumInterval) {
+        $RecurrenceSeconds, $MinimumSeconds = foreach ($Value in [string]$task.Recurrence, [string]$MinimumInterval) {
+            if ($Value -match '^\d+$') { $Value = '{0}d' -f $Value }
+            switch -Regex ($Value) {
+                '(\d+)m$' { [int64]$Matches[1] * 60 }
+                '(\d+)h$' { [int64]$Matches[1] * 3600 }
+                '(\d+)d$' { [int64]$Matches[1] * 86400 }
+                default { [int64]0 }
+            }
+        }
+        if ($RecurrenceSeconds -lt $MinimumSeconds) {
+            $TenantKey = if ($TenantInfo.customerId) { $TenantInfo.customerId } else { $Tenant }
+            $HistoryTable = Get-CippTable -tablename 'AlertRunHistory'
+            $SafeRowKey = ConvertTo-CIPPODataFilterValue -Value ('{0}_{1}' -f $task.RowKey, $TenantKey) -Type String
+            $LastRun = Get-CIPPAzDataTableEntity @HistoryTable -Filter "PartitionKey eq 'LastRun' and RowKey eq '$SafeRowKey'"
+            $LastSlot = [int64]($LastRun.ScheduledTime -as [int64])
+            if ($LastSlot -gt 0 -and ($RunSlot - $LastSlot) -lt $MinimumSeconds) {
+                $Summary = 'Skipped: this alert runs at most every {0}, and it last completed for this tenant for the run scheduled at {1:yyyy-MM-dd HH:mm} UTC.' -f $MinimumInterval, [datetimeoffset]::FromUnixTimeSeconds($LastSlot).UtcDateTime
+                Write-Information $Summary
+                Add-CIPPAlertRunHistory -Task $task -Tenant $Tenant -TenantId $TenantInfo.customerId -Outcome 'Skipped' -Summary $Summary -StartedUtc $RunStart -ScheduledTime $RunSlot
+                if (!$IsMultiTenantExecution) {
+                    $nextRunUnixTime = Get-CIPPScheduledTaskNextRun -Recurrence $task.Recurrence -ScheduledTime $task.ScheduledTime
+                    if ($nextRunUnixTime -eq 0) { $nextRunUnixTime = $task.ScheduledTime }
+                    $null = Update-AzDataTableEntity -Force @Table -Entity @{
+                        PartitionKey  = $task.PartitionKey
+                        RowKey        = $task.RowKey
+                        TaskState     = 'Planned'
+                        ScheduledTime = "$nextRunUnixTime"
+                    }
+                }
+                Remove-Variable -Name ScheduledTaskId -Scope Script -ErrorAction SilentlyContinue
+                # Push-ScheduledTaskPostExecution counts an empty result as a failed tenant.
+                return 'Task Skipped: ran within its minimum interval.'
+            }
+        }
+    }
+
     # Only update parent task state if this is NOT a multi-tenant execution
     # Multi-tenant executions have their parent state managed by PostExecution
     if (!$IsMultiTenantExecution) {
@@ -161,7 +223,7 @@ function Push-ExecScheduledCommand {
         }
     }
 
-    $Command = Get-Command -Name $Item.Command -ErrorAction SilentlyContinue
+    $Command = $ExecutionContext.InvokeCommand.GetCommand($Item.Command, 'Function')
     if ($null -eq $Command) {
         $Results = "Task Failed: The command $($Item.Command) does not exist."
         $State = 'Failed'
@@ -179,7 +241,7 @@ function Push-ExecScheduledCommand {
         return
     }
 
-    if ($Command.Module -notin @('CIPPCore', 'CIPPAlerts', 'CIPPStandards', 'CIPPTests', 'CIPPDB', 'CippExtensions', 'CIPPActivityTriggers')) {
+    if ($Command.ModuleName -notin @('CIPPCore', 'CIPPAlerts', 'CIPPStandards', 'CIPPBaselines', 'CIPPTests', 'CIPPDB', 'CippExtensions', 'CIPPActivityTriggers')) {
         $State = 'Failed'
         Write-LogMessage -headers $Headers -API 'ScheduledTask' -message "Blocked attempt to schedule command from unauthorized module: $($Command.ModuleName)\$($Item.Command)" -Sev 'Warning'
         $Results = "Task blocked: The command '$($Item.Command)' is not permitted to run as a scheduled task."
@@ -227,6 +289,58 @@ function Push-ExecScheduledCommand {
         Write-Information "Failed to remove parameters: $($_.Exception.Message)"
     }
 
+    # Stored parameters are user input: the command's tenant parameter is forced to the authorized
+    # task tenant so a stored value can never target another tenant. When a command declares more
+    # than one tenant-identifying name, only the most specific one is injected and the others are
+    # dropped so the command resolves them itself.
+    $DeclaredTenantParams = [array](@('TenantFilter', 'Tenant', 'TenantId') | Where-Object { $Function.Parameters.ContainsKey($_) })
+    foreach ($TenantParamName in $DeclaredTenantParams) {
+        $StoredTenantValue = $commandParameters[$TenantParamName]
+        $StoredTenantString = [string]($StoredTenantValue.value ?? $StoredTenantValue)
+        if (![string]::IsNullOrWhiteSpace($StoredTenantString) -and $StoredTenantString -ne [string]$Tenant) {
+            Write-LogMessage -API 'Scheduler_UserTasks' -tenant $Tenant -tenantid $TenantInfo.customerId -message "Task $($task.Name): stored parameter -$TenantParamName value '$StoredTenantString' does not match the authorized tenant '$Tenant' and was overridden." -sev Error
+        }
+        if ($TenantParamName -eq $DeclaredTenantParams[0]) {
+            $commandParameters[$TenantParamName] = $Tenant
+        } else {
+            $commandParameters.Remove($TenantParamName)
+        }
+    }
+
+    # The same rule applies below the top level: activity functions take the tenant inside an object parameter
+    # (-Item), so a tenant carried anywhere in the stored parameters is forced to the task tenant as well. An
+    # all-tenants task is left alone - its creator already had every tenant.
+    if ($Tenant -and $Tenant -ne 'AllTenants') {
+        $OwnTenantValues = @($Tenant, $TenantInfo.customerId, $TenantInfo.defaultDomainName) | Where-Object { $_ }
+        $ForeignTenants = [System.Collections.Generic.List[string]]::new()
+        $Pending = [System.Collections.Generic.Stack[object]]::new()
+        foreach ($Value in @($commandParameters.Values)) { $Pending.Push($Value) }
+        while ($Pending.Count -gt 0) {
+            $Node = $Pending.Pop()
+            if ($Node -is [System.Collections.IDictionary]) {
+                foreach ($Key in @($Node.Keys)) {
+                    $Child = $Node[$Key]
+                    if ($Key -notin 'TenantFilter', 'Tenant', 'TenantId', 'customerId') {
+                        if ($null -ne $Child -and $Child -isnot [string]) { $Pending.Push($Child) }
+                        continue
+                    }
+                    # A tenant picked in the UI is stored as a selector object; its value is what a command reads.
+                    $Holder, $Name = if ($Child -is [System.Collections.IDictionary] -and $Child.Contains('value')) { $Child, 'value' } else { $Node, $Key }
+                    $Stored = [string]$Holder[$Name]
+                    if ([string]::IsNullOrWhiteSpace($Stored) -or $Stored -in $OwnTenantValues) { continue }
+                    if ($Holder[$Name] -isnot [string]) { $Pending.Push($Child); continue }
+                    $ForeignTenants.Add($Stored)
+                    $Holder[$Name] = if ($Key -in 'TenantId', 'customerId' -and $TenantInfo.customerId) { $TenantInfo.customerId } else { $Tenant }
+                }
+            } elseif ($Node -is [System.Collections.IEnumerable] -and $Node -isnot [string]) {
+                foreach ($Entry in $Node) { if ($null -ne $Entry -and $Entry -isnot [string]) { $Pending.Push($Entry) } }
+            }
+        }
+        if ($ForeignTenants.Count -gt 0) {
+            Write-LogMessage -API 'Scheduler_UserTasks' -tenant $Tenant -tenantid $TenantInfo.customerId -message "Task $($task.Name): stored parameters named other tenants ($(($ForeignTenants | Sort-Object -Unique) -join ', ')), which do not match the authorized tenant '$Tenant'; the authorized tenant was used." -sev Error
+        }
+    }
+
     if ($IsTriggerTask -eq $true -and $Trigger.ExecutePerResource -ne $true) {
         # iterate through paramters looking for %variables% and replace them with matched data from the delta query
         # examples would be %id% to be the id of the result
@@ -252,7 +366,10 @@ function Push-ExecScheduledCommand {
         }
     } elseif ($IsTriggerTask -eq $true -and $Trigger.ExecutePerResource -eq $true) {
         Write-Information 'This is a trigger task with ExecutePerResource set to true. Iterating through matched data to execute command per resource.'
+        $ResourceRuns = 0
+        $ResourceFailures = 0
         $results = foreach ($dataItem in $DeltaResults.MatchedData) {
+            $ResourceRuns++
             $individualCommandParameters = $commandParameters.Clone()
             try {
                 foreach ($key in $individualCommandParameters.Keys) {
@@ -273,12 +390,26 @@ function Push-ExecScheduledCommand {
                 Write-Information "Failed to process trigger data parameters for individual execution: $($_.Exception.Message)"
             }
             try {
-                Write-Information "Executing command $($Item.Command) for individual matched data item with parameters: $($individualCommandParameters | ConvertTo-Json -Depth 10)"
+                $LoggedParameters = $individualCommandParameters.Clone()
+                $LoggedParameters.Remove('Headers')
+                Write-CippResultLog -Prefix "Executing command $($Item.Command) for individual matched data item with parameters" -Value $LoggedParameters
+                if ($PrivilegedUserRestricted) {
+                    $Targets = @(Get-CIPPPrivilegedUserTaskTarget -Command $Item.Command -Parameters $individualCommandParameters -TenantFilter $Tenant)
+                    if ($Targets.Count -gt 0) { Assert-CippPrivilegedUserAccess -TenantFilter $Tenant -UserId $Targets -Enforce }
+                }
                 & $Item.Command @individualCommandParameters
-                Write-Information "Results for individual execution: $($results | ConvertTo-Json -Depth 10)"
+                Write-CippResultLog -Prefix 'Results for individual execution' -Value $results
             } catch {
+                # Emitted into the results so the failure shows on the task and in its notifications instead of only in the function log.
+                $ResourceFailures++
                 Write-Information "Failed to execute command for individual matched data item: $($_.Exception.Message)"
+                "Task Failed: $($_.Exception.Message)"
             }
+        }
+        # Same rule as the multi-tenant aggregation: the run is failed when every resource failed. Partial failures stay visible in the results.
+        if ($ResourceRuns -gt 0 -and $ResourceFailures -eq $ResourceRuns) {
+            $State = 'Failed'
+            Write-LogMessage -API 'Scheduler_UserTasks' -tenant $Tenant -tenantid $TenantInfo.customerId -message "Failed to execute task $($task.Name): the command failed for all $ResourceRuns matched resource(s). See the task results for details." -sev Error
         }
     }
 
@@ -286,18 +417,33 @@ function Push-ExecScheduledCommand {
         if (-not $Trigger.ExecutePerResource) {
             try {
                 # For orchestrator-based commands, add TaskInfo to enable post-execution updates
-                if ($Item.Command -eq 'Invoke-CIPPOffboardingJob') {
-                    Write-Information 'Adding TaskInfo to command parameters for orchestrator-based offboarding'
+                if ($Item.Command -in 'Invoke-CIPPOffboardingJob', 'Invoke-CIPPOnboardingJob') {
+                    Write-Information 'Adding TaskInfo to command parameters for the offboarding or onboarding job'
                     $commandParameters['TaskInfo'] = $task
                 }
 
-                Write-Information "Starting task: $($Item.Command) for tenant: $Tenant with parameters: $($commandParameters | ConvertTo-Json -Depth 10)"
+                $LoggedParameters = $commandParameters.Clone()
+                $LoggedParameters.Remove('Headers')
+                $LoggedParameters.Remove('TaskInfo')
+                Write-CippResultLog -Prefix "Starting task: $($Item.Command) for tenant: $Tenant with parameters" -Value $LoggedParameters
+                if ($PrivilegedUserRestricted) {
+                    $Targets = @(Get-CIPPPrivilegedUserTaskTarget -Command $Item.Command -Parameters $commandParameters -TenantFilter $Tenant)
+                    if ($Targets.Count -gt 0) { Assert-CippPrivilegedUserAccess -TenantFilter $Tenant -UserId $Targets -Enforce }
+                }
                 $results = & $Item.Command @commandParameters
             } catch {
-                $results = "Task Failed: $($_.Exception.Message)"
+                $ExceptionData = Get-CippException -Exception $_
+                $results = "Task Failed: $($ExceptionData.NormalizedError)"
                 $State = 'Failed'
+                Write-LogMessage -API 'Scheduler_UserTasks' -tenant $Tenant -tenantid $TenantInfo.customerId -message "Failed to execute task $($task.Name): $($ExceptionData.NormalizedError)" -sev Error -LogData $ExceptionData
             }
             Write-Information 'Ran the command. Processing results'
+            # A recurring command can end its own recurrence by setting Recurrence to '0' on its row
+            # (Invoke-CIPPIntuneApprovalRetry does, once its approval request is resolved).
+            if ($task.Recurrence -and $task.Recurrence -ne '0') {
+                $LatestRecurrence = (Get-AzDataTableEntity @Table -Filter "PartitionKey eq '$($task.PartitionKey)' and RowKey eq '$($task.RowKey)'" -Property Recurrence).Recurrence
+                if ($null -ne $LatestRecurrence) { $task.Recurrence = $LatestRecurrence }
+            }
         }
 
         # Extract TaskAttachments from structured output before general result processing
@@ -310,9 +456,19 @@ function Push-ExecScheduledCommand {
             $results = $results.Results
         }
 
-        Write-Information "Results: $($results | ConvertTo-Json -Depth 10)"
+        Write-CippResultLog -Prefix 'Results' -Value $results
         if ($item.command -like 'Get-CIPPAlert*') {
             Write-Information 'This is an alert task. Processing results as alerts.'
+            $Outcome = if ($State -eq 'Failed') { 'Failed' } elseif ($AlertRun.Reported) { 'Completed' } else { 'Not reported' }
+            $Summary = switch ($Outcome) {
+                'Failed' { [string]$results }
+                'Completed' { '{0} new, {1} reopened, {2} continuing, {3} resolved, {4} snoozed' -f [int]$AlertRun.New, [int]$AlertRun.Reopened, [int]$AlertRun.Continuing, [int]$AlertRun.Resolved, [int]$AlertRun.Snoozed }
+                default { 'The alert finished without reporting a result, so the check may not have completed. See the logbook for this tenant.' }
+            }
+            Add-CIPPAlertRunHistory -Task $task -Tenant $Tenant -TenantId $TenantInfo.customerId -Outcome $Outcome -Summary $Summary -Counts $AlertRun -StartedUtc $RunStart -ScheduledTime $RunSlot -DurationMs ([int64]([datetime]::UtcNow - $RunStart).TotalMilliseconds) -RecordCompletion:($Outcome -eq 'Completed' -and [bool]$MinimumInterval)
+            if ($Outcome -eq 'Completed' -and [int]$AlertRun.Open -eq 0 -and $task.PostExecution -like '*psa*') {
+                Close-CippExtAlertTicket -TenantFilter $Tenant -ConsolidationKey "$Tenant|$($task.RowKey)" -AlertName $task.Name -ResolvedCount ([int]$AlertRun.Resolved)
+            }
             $results = @($results)
             $TaskType = 'Alert'
         } else {
@@ -332,7 +488,7 @@ function Push-ExecScheduledCommand {
                     @{ Results = $Message }
                 }
             }
-            Write-Information "Results after processing: $($results | ConvertTo-Json -Depth 10)"
+            Write-CippResultLog -Prefix 'Results after processing' -Value $results
             Write-Information 'Moving onto storing results'
             if ($results -is [string]) {
                 $StoredResults = $results
@@ -341,7 +497,7 @@ function Push-ExecScheduledCommand {
                 $StoredResults = $results | ConvertTo-Json -Compress -Depth 20 | Out-String
             }
         }
-        Write-Information "Results: $($results | ConvertTo-Json -Depth 10)"
+        Write-CippResultLog -Prefix 'Results' -Value $results
         if ($StoredResults.Length -gt 64000 -or $IsMultiTenantTask) {
             $TaskResultsTable = Get-CippTable -tablename 'ScheduledTaskResults'
             $TaskResults = @{
@@ -359,27 +515,14 @@ function Push-ExecScheduledCommand {
         # never less informative than the raw exception message it replaced.
         $ExceptionData = Get-CippException -Exception $_
         $errorMessage = $ExceptionData.NormalizedError
-        #if recurrence is just a number, add it in days.
-        if ($task.Recurrence -match '^\d+$') {
-            $task.Recurrence = $task.Recurrence + 'd'
-        }
-        $secondsToAdd = switch -Regex ($task.Recurrence) {
-            '(\d+)m$' { [int64]$matches[1] * 60 }
-            '(\d+)h$' { [int64]$matches[1] * 3600 }
-            '(\d+)d$' { [int64]$matches[1] * 86400 }
-            default { 0 }
-        }
-
-        if ($secondsToAdd -gt 0) {
-            $unixtimeNow = [int64](([datetime]::UtcNow) - (Get-Date '1/1/1970')).TotalSeconds
-            if ([int64]$task.ScheduledTime -lt ($unixtimeNow - $secondsToAdd)) {
-                $task.ScheduledTime = $unixtimeNow
-            }
-        }
-
-        $nextRunUnixTime = [int64]$task.ScheduledTime + [int64]$secondsToAdd
-        if ($task.Recurrence -ne 0) { $State = 'Failed - Planned' } else { $State = 'Failed' }
-        Write-Information "The job is recurring, but failed. It was scheduled for $($task.ScheduledTime). The next runtime should be $nextRunUnixTime"
+        $nextRunUnixTime = Get-CIPPScheduledTaskNextRun -Recurrence $task.Recurrence -ScheduledTime $task.ScheduledTime
+        if ($nextRunUnixTime -eq 0) { $nextRunUnixTime = $task.ScheduledTime }
+        # Failed is terminal. An empty recurrence or a trigger that fires once must not be re-queued, same as the final state write below.
+        $IsRecurring = $task.Recurrence -and $task.Recurrence -ne '0' -and ($Trigger.ExecutionMode.value ?? $Trigger.ExecutionMode) -ne 'once'
+        $State = $IsRecurring ? 'Failed - Planned' : 'Failed'
+        # The final state write stores $StoredResults; carry the error there so partial or empty results do not replace it.
+        $StoredResults = "$errorMessage"
+        Write-Information "The job failed. It was scheduled for $($task.ScheduledTime). The next runtime should be $nextRunUnixTime"
         if (!$IsMultiTenantExecution) {
             Update-AzDataTableEntity -Force @Table -Entity @{
                 PartitionKey  = $task.PartitionKey
@@ -404,7 +547,18 @@ function Push-ExecScheduledCommand {
         if ($TaskAttachments) {
             $AlertParams.Attachments = $TaskAttachments
         }
-        Send-CIPPScheduledTaskAlert @AlertParams
+        $PostExecutionResults = @(Send-CIPPScheduledTaskAlert @AlertParams)
+        # Keep the delivery outcomes with the task, so a failed webhook, email or PSA note shows on the task page.
+        try {
+            $TaskTable = Get-CippTable -tablename 'ScheduledTasks'
+            $null = Update-AzDataTableEntity -Force @TaskTable -Entity @{
+                PartitionKey         = $task.PartitionKey
+                RowKey               = $task.RowKey
+                PostExecutionResults = [string](ConvertTo-Json -Compress -Depth 5 -InputObject $PostExecutionResults)
+            }
+        } catch {
+            Write-Information "Could not store the post-execution results: $($_.Exception.Message)"
+        }
     }
 
     try {
@@ -435,39 +589,22 @@ function Push-ExecScheduledCommand {
             # The PostExecution function will aggregate all results and update the parent task
             Write-Information "Multi-tenant execution for tenant $Tenant - parent task state will be updated by PostExecution"
         } elseif ($task.Recurrence -eq '0' -or [string]::IsNullOrEmpty($task.Recurrence) -or $Trigger.ExecutionMode.value -eq 'once' -or $Trigger.ExecutionMode -eq 'once') {
-            Write-Information 'Recurrence empty or 0. Task is not recurring. Setting task state to completed.'
+            Write-Information 'Recurrence empty or 0. Task is not recurring. Setting the final task state.'
             Update-AzDataTableEntity -Force @Table -Entity @{
                 PartitionKey = $task.PartitionKey
                 RowKey       = $task.RowKey
                 Results      = "$StoredResults"
-                TaskState    = 'Completed'
+                TaskState    = $State -like 'Failed*' ? 'Failed' : 'Completed'
             }
         } else {
-            #if recurrence is just a number, add it in days.
-            if ($task.Recurrence -match '^\d+$') {
-                $task.Recurrence = $task.Recurrence + 'd'
-            }
-            $secondsToAdd = switch -Regex ($task.Recurrence) {
-                '(\d+)m$' { [int64]$matches[1] * 60 }
-                '(\d+)h$' { [int64]$matches[1] * 3600 }
-                '(\d+)d$' { [int64]$matches[1] * 86400 }
-                default { 0 }
-            }
-
-            if ($secondsToAdd -gt 0) {
-                $unixtimeNow = [int64](([datetime]::UtcNow) - (Get-Date '1/1/1970')).TotalSeconds
-                if ([int64]$task.ScheduledTime -lt ($unixtimeNow - $secondsToAdd)) {
-                    $task.ScheduledTime = $unixtimeNow
-                }
-            }
-
-            $nextRunUnixTime = [int64]$task.ScheduledTime + [int64]$secondsToAdd
+            $nextRunUnixTime = Get-CIPPScheduledTaskNextRun -Recurrence $task.Recurrence -ScheduledTime $task.ScheduledTime
+            if ($nextRunUnixTime -eq 0) { $nextRunUnixTime = $task.ScheduledTime }
             Write-Information "The job is recurring. It was scheduled for $($task.ScheduledTime). The next runtime should be $nextRunUnixTime"
             Update-AzDataTableEntity -Force @Table -Entity @{
                 PartitionKey  = $task.PartitionKey
                 RowKey        = $task.RowKey
                 Results       = "$StoredResults"
-                TaskState     = 'Planned'
+                TaskState     = $State -like 'Failed*' ? 'Failed - Planned' : 'Planned'
                 ScheduledTime = "$nextRunUnixTime"
             }
         }
@@ -475,9 +612,13 @@ function Push-ExecScheduledCommand {
         Write-Warning "Failed to update task state: $($_.Exception.Message)"
         Write-Information $_.InvocationInfo.PositionMessage
     }
+    Remove-Variable -Name ScheduledTaskId -Scope Script -ErrorAction SilentlyContinue
+    if ($State -like 'Failed*') {
+        # The failure was logged where it happened. Push-ScheduledTaskPostExecution counts this return as a failed tenant.
+        return 'Task Failed.'
+    }
     if ($TaskType -ne 'Alert') {
         Write-LogMessage -API 'Scheduler_UserTasks' -tenant $Tenant -tenantid $TenantInfo.customerId -message "Successfully executed task: $($task.Name)" -sev Info
     }
-    Remove-Variable -Name ScheduledTaskId -Scope Script -ErrorAction SilentlyContinue
     return 'Task Completed Successfully.'
 }

@@ -1,7 +1,7 @@
 function Invoke-ListCalendarPermissions {
     <#
     .FUNCTIONALITY
-        Entrypoint
+        Entrypoint,TenantGroup
     .ROLE
         Exchange.Mailbox.Read
     .DESCRIPTION
@@ -16,6 +16,9 @@ function Invoke-ListCalendarPermissions {
     # Serve from the reporting database cache instead of live Graph. Much faster, especially for AllTenants.
     $UseReportDB = $Request.Query.UseReportDB -eq $true
     $ByUser = $Request.Query.ByUser
+    if (-not $UserID -and -not $UseReportDB) {
+        return ([HttpResponseContext]@{ StatusCode = [HttpStatusCode]::BadRequest; Body = @{ Results = 'UserID is required unless UseReportDB is set' } })
+    }
 
     try {
         # If UseReportDB is specified and no specific UserID, retrieve from report database
@@ -29,6 +32,16 @@ function Invoke-ListCalendarPermissions {
                 $ReportParams.ByUser = $true
             }
             try {
+                # Return one page per request as { Results, Metadata } with a continuation token in Metadata.nextLink.
+                if ($Request.Query.manualPagination -eq $true) {
+                    # Cached rows per page, clamped between 250 and 10000. Defaults to 5000. Pages hold whole tenants.
+                    $PageSize = $Request.Query.PageSize -as [int]
+                    return ([HttpResponseContext]@{
+                            StatusCode = [HttpStatusCode]::OK
+                            # Continuation token from the previous page's Metadata.nextLink; opaque to callers.
+                            Body       = Get-CIPPReportPage -TenantFilter $TenantFilter -Type 'CalendarPermissions' -PageSize $PageSize -ContinuationToken $Request.Query.nextLink -Report { param($Tenant) Get-CIPPCalendarPermissionReport -TenantFilter $Tenant -ByUser:($ByUser -eq 'true') }
+                        })
+                }
                 $GraphRequest = Get-CIPPCalendarPermissionReport @ReportParams
                 $StatusCode = [HttpStatusCode]::OK
             } catch {
@@ -58,13 +71,39 @@ function Invoke-ListCalendarPermissions {
         # UserId is what the remove action sends back; without it Exchange only has a display name,
         # which it cannot resolve when two recipients share one.
         $Permissions = Resolve-CIPPFolderPermissionUser -TenantFilter $TenantFilter -FolderIdentity $CalParam.Identity -Permissions $Permissions
-        $GraphRequest = $Permissions | Select-Object Identity, User, UserId, AccessRights, FolderName, @{ Name = 'MailboxInfo'; Expression = { $Mailbox } }
+        # Exchange names internal grantees by display name and external shares by address; a calendar
+        # shared with a consumer address is held by 'ExchangePublishedUser.<address>'. A resolved UserId
+        # is an internal recipient whatever its display name looks like.
+        $GraphRequest = foreach ($Permission in $Permissions) {
+            $User = [string]$Permission.User
+            $AccessScope = $null
+            $ExternalAddress = $null
+            if ($User -like 'ExchangePublishedUser.*') {
+                $AccessScope = 'External (published link)'
+                $ExternalAddress = $User.Substring(22)
+            } elseif (-not $Permission.UserId -and $User -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+                $AccessScope = 'External'
+                $ExternalAddress = $User
+            } elseif ($User -notin 'Default', 'Anonymous') {
+                $AccessScope = 'Internal'
+            }
+            [PSCustomObject]@{
+                Identity        = $Permission.Identity
+                User            = $Permission.User
+                UserId          = $Permission.UserId
+                AccessRights    = $Permission.AccessRights
+                FolderName      = $Permission.FolderName
+                AccessScope     = $AccessScope
+                ExternalAddress = $ExternalAddress
+                MailboxInfo     = $Mailbox
+            }
+        }
 
         Write-LogMessage -API $APIName -tenant $TenantFilter -message "Calendar permissions listed for $($TenantFilter)" -sev Debug
         $StatusCode = [HttpStatusCode]::OK
     } catch {
         $ErrorMessage = Get-NormalizedError -Message $_.Exception.Message
-        $StatusCode = [HttpStatusCode]::Forbidden
+        $StatusCode = [HttpStatusCode]::InternalServerError
         $GraphRequest = $ErrorMessage
     }
 

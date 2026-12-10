@@ -33,6 +33,15 @@ function Invoke-EditGroup {
         else { 'Security' }
     }
 
+    # Devices to remove from the group, as options carrying the device's directory object ID
+    $RemoveDevices = $UserObj.RemoveDevice
+    if ($RemoveDevices -and $GroupType -in @('Distribution List', 'Mail-Enabled Security')) {
+        return ([HttpResponseContext]@{
+                StatusCode = [HttpStatusCode]::BadRequest
+                Body       = @{ Results = "Devices cannot be removed from a $GroupType group. No changes were made." }
+            })
+    }
+
     $AddMembers = $UserObj.AddMember
 
     $TenantId = $UserObj.tenantId ?? $UserObj.tenantFilter
@@ -72,7 +81,7 @@ function Invoke-EditGroup {
                 mailEnabled     = $OrgGroup.mailEnabled
                 securityEnabled = $SecurityEnabled
             }
-            Write-Host "body: $($PatchObj | ConvertTo-Json -Depth 10 -Compress)" -ForegroundColor Yellow
+            Write-Information "body: $($PatchObj | ConvertTo-Json -Depth 10 -Compress)"
             if ($UserObj.membershipRules) { $PatchObj | Add-Member -MemberType NoteProperty -Name 'membershipRule' -Value $UserObj.membershipRules -Force }
             try {
                 $null = New-GraphPOSTRequest -type PATCH -uri "https://graph.microsoft.com/beta/groups/$($GroupId)" -tenantid $UserObj.tenantFilter -body ($PatchObj | ConvertTo-Json -Depth 10 -Compress)
@@ -220,7 +229,7 @@ function Invoke-EditGroup {
         if ($RemoveContact) {
             $RemoveContact | ForEach-Object {
                 $Member = $_.addedFields.userPrincipalName ?? $_.value
-                $MemberID = $_.value
+                $MemberID = $_.addedFields.id ?? $_.value
                 if ($GroupType -eq 'Distribution list' -or $GroupType -eq 'Mail-Enabled Security') {
                     $RemoveContactGuid = [Guid]::NewGuid().ToString()
                     $Params = @{ Identity = $GroupId; Member = $MemberID ; BypassSecurityGroupManagerCheck = $true }
@@ -237,7 +246,7 @@ function Invoke-EditGroup {
                             OperationGuid = $RemoveContactGuid
                         })
                 } else {
-                    Write-LogMessage -API $APIName-tenant $TenantId -headers $Headers -message 'You cannot remove a contact from a Security Group' -Sev 'Error'
+                    Write-LogMessage -API $APIName -tenant $TenantId -headers $Headers -message 'You cannot remove a contact from a Security Group' -Sev 'Error'
                     $Results.Add('You cannot remove a contact from a Security Group')
                 }
             }
@@ -252,6 +261,7 @@ function Invoke-EditGroup {
             $RemoveMembers | ForEach-Object {
                 $Member = $_.addedFields.userPrincipalName ?? $_.value
                 $MemberID = $_.value
+                $MemberLabel = if (-not $_.addedFields.userPrincipalName -and $_.addedFields.displayName) { "$($_.addedFields.displayName) ($MemberID)" } else { $Member }
                 if ($GroupType -eq 'Distribution list' -or $GroupType -eq 'Mail-Enabled Security') {
                     $RemoveMemberGuid = [Guid]::NewGuid().ToString()
                     $Params = @{ Identity = $GroupId; Member = $Member ; BypassSecurityGroupManagerCheck = $true }
@@ -263,7 +273,7 @@ function Invoke-EditGroup {
                             OperationGuid = $RemoveMemberGuid
                         })
                     $ExoLogs.Add(@{
-                            message       = "Removed member $Member from $($GroupName) group"
+                            message       = "Removed member $MemberLabel from $($GroupName) group"
                             target        = $Member
                             OperationGuid = $RemoveMemberGuid
                         })
@@ -274,7 +284,7 @@ function Invoke-EditGroup {
                             url    = "groups/$($GroupId)/members/$MemberID/`$ref"
                         })
                     $GraphLogs.Add(@{
-                            message = "Removed member $Member from $($GroupName) group"
+                            message = "Removed member $MemberLabel from $($GroupName) group"
                             id      = "removeMember-$Member"
                         })
                 }
@@ -282,6 +292,20 @@ function Invoke-EditGroup {
         }
     } catch {
         Write-Warning "Error in RemoveMembers: $($_.Exception.Message)"
+    }
+
+    foreach ($Device in $RemoveDevices) {
+        $DeviceID = $Device.value
+        $DeviceLabel = "$($Device.addedFields.displayName) ($DeviceID)"
+        $BulkRequests.Add(@{
+                id     = "removeDevice-$DeviceID"
+                method = 'DELETE'
+                url    = "groups/$($GroupId)/members/$DeviceID/`$ref"
+            })
+        $GraphLogs.Add(@{
+                message = "Removed device $DeviceLabel from $($GroupName) group"
+                id      = "removeDevice-$DeviceID"
+            })
     }
 
     $AddOwners = $UserObj.AddOwner
@@ -421,6 +445,101 @@ function Invoke-EditGroup {
 
 
 
+    # Send As and Send on Behalf only exist on mail-enabled groups
+    if ($GroupType -in @('Distribution List', 'Mail-Enabled Security', 'Microsoft 365')) {
+        foreach ($SendAsChange in @(
+                @{ Action = 'Add'; Items = $UserObj.AddSendAs }
+                @{ Action = 'Remove'; Items = $UserObj.RemoveSendAs }
+            )) {
+            foreach ($Item in @($SendAsChange.Items | Where-Object { $_ })) {
+                $Trustee = $Item.addedFields.userPrincipalName ?? $Item.value ?? $Item
+                $Cmdlet = Set-CIPPMailboxPermission -UserId $GroupId -AccessUser $Trustee -PermissionLevel 'SendAs' -Action $SendAsChange.Action -TenantFilter $TenantId -AsCmdletObject
+                $SendAsGuid = [Guid]::NewGuid().ToString()
+                $ExoBulkRequests.Add(@{
+                        CmdletInput   = @{
+                            CmdletName = $Cmdlet.CmdletName
+                            Parameters = $Cmdlet.Parameters
+                        }
+                        OperationGuid = $SendAsGuid
+                    })
+                $Verb = if ($SendAsChange.Action -eq 'Add') { "Granted $Trustee Send As on" } else { "Removed Send As for $Trustee from" }
+                $ExoLogs.Add(@{
+                        message       = "$Verb $($GroupName) group"
+                        target        = $GroupId
+                        OperationGuid = $SendAsGuid
+                    })
+            }
+        }
+
+        $AddSendOnBehalf = @($UserObj.AddSendOnBehalf | Where-Object { $_ } | ForEach-Object { $_.addedFields.userPrincipalName ?? $_.value ?? $_ })
+        $RemoveSendOnBehalf = @($UserObj.RemoveSendOnBehalf | Where-Object { $_ } | ForEach-Object { $_.addedFields.userPrincipalName ?? $_.value ?? $_ })
+        if ($AddSendOnBehalf.Count -gt 0 -or $RemoveSendOnBehalf.Count -gt 0) {
+            $SendOnBehalfChange = @{ '@odata.type' = '#Exchange.GenericHashTable' }
+            if ($AddSendOnBehalf.Count -gt 0) { $SendOnBehalfChange.add = $AddSendOnBehalf }
+            if ($RemoveSendOnBehalf.Count -gt 0) { $SendOnBehalfChange.remove = $RemoveSendOnBehalf }
+            $Params = @{ Identity = $GroupId; GrantSendOnBehalfTo = $SendOnBehalfChange }
+            if ($GroupType -eq 'Microsoft 365') {
+                $SendOnBehalfCmdlet = 'Set-UnifiedGroup'
+            } else {
+                $SendOnBehalfCmdlet = 'Set-DistributionGroup'
+                $Params.BypassSecurityGroupManagerCheck = $true
+            }
+            # One call carries every Send on Behalf change, so its result is reported once per user
+            $SendOnBehalfGuid = [Guid]::NewGuid().ToString()
+            $ExoBulkRequests.Add(@{
+                    CmdletInput   = @{
+                        CmdletName = $SendOnBehalfCmdlet
+                        Parameters = $Params
+                    }
+                    OperationGuid = $SendOnBehalfGuid
+                })
+            foreach ($User in $AddSendOnBehalf) {
+                $ExoLogs.Add(@{ message = "Granted $User Send on Behalf on $($GroupName) group"; target = $GroupId; OperationGuid = $SendOnBehalfGuid; SendOnBehalf = $true })
+            }
+            foreach ($User in $RemoveSendOnBehalf) {
+                $ExoLogs.Add(@{ message = "Removed Send on Behalf for $User from $($GroupName) group"; target = $GroupId; OperationGuid = $SendOnBehalfGuid; SendOnBehalf = $true })
+            }
+        }
+
+        # Proxy addresses (aliases) to add to the group, as plain addresses or smtp:-prefixed
+        $AddedAliases = $UserObj.AddedAliases
+        # Proxy addresses (aliases) to remove from the group
+        $RemovedAliases = $UserObj.RemovedAliases
+        $AddAliases, $RemoveAliases = foreach ($AliasList in $AddedAliases, $RemovedAliases) {
+            , @($AliasList | Where-Object { $_ } | ForEach-Object {
+                    $Alias = "$($_.value ?? $_)".Trim()
+                    if ($Alias -match '^[a-z0-9]+:') { $Alias } else { "smtp:$Alias" }
+                })
+        }
+        if ($AddAliases.Count -gt 0 -or $RemoveAliases.Count -gt 0) {
+            $AliasChange = @{ '@odata.type' = '#Exchange.GenericHashTable' }
+            if ($AddAliases.Count -gt 0) { $AliasChange.add = $AddAliases }
+            if ($RemoveAliases.Count -gt 0) { $AliasChange.remove = $RemoveAliases }
+            $Params = @{ Identity = $GroupId; EmailAddresses = $AliasChange }
+            if ($GroupType -eq 'Microsoft 365') {
+                $AliasCmdlet = 'Set-UnifiedGroup'
+            } else {
+                $AliasCmdlet = 'Set-DistributionGroup'
+                $Params.BypassSecurityGroupManagerCheck = $true
+            }
+            # One call carries every alias change, so they share an OperationGuid and succeed or fail together
+            $AliasGuid = [Guid]::NewGuid().ToString()
+            $ExoBulkRequests.Add(@{
+                    CmdletInput   = @{
+                        CmdletName = $AliasCmdlet
+                        Parameters = $Params
+                    }
+                    OperationGuid = $AliasGuid
+                })
+            foreach ($Alias in $AddAliases) {
+                $ExoLogs.Add(@{ message = "Added alias $($Alias -replace '^smtp:') to $($GroupName) group"; target = $GroupId; OperationGuid = $AliasGuid })
+            }
+            foreach ($Alias in $RemoveAliases) {
+                $ExoLogs.Add(@{ message = "Removed alias $($Alias -replace '^smtp:') from $($GroupName) group"; target = $GroupId; OperationGuid = $AliasGuid })
+            }
+        }
+    }
+
     Write-Information "Graph Bulk Requests: $($BulkRequests.Count)"
     if ($BulkRequests.Count -gt 0) {
         #Write-Warning 'EditUser - Executing Graph Bulk Requests'
@@ -465,14 +584,44 @@ function Invoke-EditGroup {
                 $Results.Add("Success - $($ExoResult.Operation.message)")
                 Write-LogMessage -headers $Headers -API $APIName -tenant $TenantId -message $ExoResult.Operation.message -Sev 'Info'
             } else {
-                $Results.Add("Error - $($ExoResult.ErrorMessage)")
+                $ErrorText = $ExoResult.ErrorMessage
+                # Send on Behalf only accepts recipients with a mailbox; Exchange reports anything else as not found
+                if ($ExoResult.Operation.SendOnBehalf -and $ErrorText -match 'Couldn''t find object "([^"]+)"') {
+                    $ErrorText = "Send on Behalf was not changed on $($GroupName): $($Matches[1]) has no mailbox. Send on Behalf can only be given to users with a mailbox."
+                }
+                $Results.Add("Error - $ErrorText")
                 Write-LogMessage -headers $Headers -API $APIName -tenant $TenantId -message "$($ExoResult.Operation.message) failed: $($ExoResult.ErrorMessage)" -Sev 'Error'
             }
         }
     }
 
-    # Only process licenses for Security groups
-    if ($GroupType -eq 'Security') {
+    # New primary email address for the group; the previous primary stays on the group as an alias
+    $PrimarySmtpAddress = "$($UserObj.PrimarySmtpAddress)".Trim()
+    # Runs after the bulk above on purpose: Exchange refuses EmailAddresses and PrimarySmtpAddress in
+    # one call, and the alias change has to land first when the new primary is one of the added aliases.
+    if ($PrimarySmtpAddress -and $GroupType -in @('Distribution List', 'Mail-Enabled Security', 'Microsoft 365')) {
+        try {
+            $Params = @{ Identity = $GroupId; PrimarySmtpAddress = $PrimarySmtpAddress }
+            if ($GroupType -eq 'Microsoft 365') {
+                $PrimaryCmdlet = 'Set-UnifiedGroup'
+            } else {
+                $PrimaryCmdlet = 'Set-DistributionGroup'
+                $Params.BypassSecurityGroupManagerCheck = $true
+            }
+            $null = New-ExoRequest -tenantid $TenantId -cmdlet $PrimaryCmdlet -cmdParams $Params -useSystemMailbox $true
+            $Message = "Set primary email address of $($GroupName) group to $PrimarySmtpAddress. The previous address is kept as an alias."
+            $Results.Add("Success - $Message")
+            Write-LogMessage -headers $Headers -API $APIName -tenant $TenantId -message $Message -Sev 'Info'
+        } catch {
+            $ErrorMessage = Get-CippException -Exception $_
+            $Results.Add("Error - Failed to set primary email address of $($GroupName) group to $($PrimarySmtpAddress): $($ErrorMessage.NormalizedError)")
+            Write-LogMessage -headers $Headers -API $APIName -tenant $TenantId -message "Failed to set primary email address of $($GroupName) group to $PrimarySmtpAddress. Error: $($ErrorMessage.NormalizedError)" -Sev 'Error' -LogData $ErrorMessage
+        }
+    }
+
+    # Group-based licensing works on any security-enabled group: security, mail-enabled security, or a
+    # Microsoft 365 group with securityEnabled. Synced groups too, licenses are cloud-only and not overwritten by sync
+    if ($OrgGroup.securityEnabled -or $GroupType -in @('Security', 'Mail-Enabled Security')) {
         $AddLicenses = @($UserObj.AddLicenses | Where-Object { $_ } | ForEach-Object { $_.value ?? $_ })
         $RemoveLicenses = @($UserObj.RemoveLicenses | Where-Object { $_ } | ForEach-Object { $_.value ?? $_ })
 
@@ -509,10 +658,12 @@ function Invoke-EditGroup {
             $null = New-GraphPOSTRequest -uri "https://graph.microsoft.com/beta/groups/$($GroupID)" -type PATCH -tenantid $TenantId -body (@{'visibility' = $VisibilityValue } | ConvertTo-Json)
 
             $Results.Add("Set group visibility to $VisibilityValue for $($GroupName).")
+            Write-LogMessage -headers $Headers -API $APIName -tenant $TenantId -message "Set group visibility to $VisibilityValue for $($GroupName)." -Sev 'Info'
         } catch {
             $ErrorMessage = Get-CippException -Exception $_
             Write-Warning "Error in visibility: $($ErrorMessage.NormalizedError) - $($_.InvocationInfo.ScriptLineNumber)"
             $Results.Add("Failed to set group visibility for $($GroupName): $($ErrorMessage.NormalizedError)")
+            Write-LogMessage -headers $Headers -API $APIName -tenant $TenantId -message "Failed to set group visibility for $($GroupName). Error:$($ErrorMessage.NormalizedError)" -Sev 'Error' -LogData $ErrorMessage
         }
     }
 

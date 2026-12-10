@@ -87,7 +87,7 @@ function Invoke-ExecGraphExplorerPreset {
             Add-CIPPAzDataTableEntity @Table -Entity $Preset -Force
             $Success = $true
         } else {
-            $Entity = Get-CIPPAzDataTableEntity @Table -Filter "RowKey eq '$Id'"
+            $Entity = Get-CIPPAzDataTableEntity @Table -Filter "RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $Id)'"
             if ($Entity.Owner -eq $Username ) {
                 if ($Action -eq 'Delete') {
                     Remove-CIPPAzDataTableEntity -Force @Table -Entity $Entity
@@ -96,7 +96,7 @@ function Invoke-ExecGraphExplorerPreset {
                 }
                 $Success = $true
             } else {
-                Write-Host "username in table: $($Entity.Owner). Username in request: $Username"
+                Write-Information "username in table: $($Entity.Owner). Username in request: $Username"
                 $Message = 'Error: You can only modify your own presets.'
                 $Success = $false
             }
@@ -106,8 +106,17 @@ function Invoke-ExecGraphExplorerPreset {
     } catch {
         $Success = $false
         $Message = $_.Exception.Message
-        $StatusCode = [HttpStatusCode]::BadRequest
+        $StatusCode = [HttpStatusCode]::InternalServerError
     }
+
+    if ($Action -in @('Save', 'Delete', 'Copy')) {
+        if ($Success) {
+            Write-LogMessage -headers $Headers -API ($Request.Params.CIPPEndpoint) -tenant 'Global' -message $Message -Sev 'Info'
+        } else {
+            Write-LogMessage -headers $Headers -API ($Request.Params.CIPPEndpoint) -tenant 'Global' -message $Message -Sev 'Error'
+        }
+    }
+
     return ([HttpResponseContext]@{
             StatusCode = $StatusCode
             Body       = @{

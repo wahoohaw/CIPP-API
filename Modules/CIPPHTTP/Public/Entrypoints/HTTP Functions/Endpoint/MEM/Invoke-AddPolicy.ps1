@@ -17,6 +17,10 @@ function Invoke-AddPolicy {
     $description = $Request.Body.Description
     $AssignTo = if ($Request.Body.AssignTo -ne 'on') { $Request.Body.AssignTo }
     $ExcludeGroup = $Request.Body.excludeGroup
+    # Sent by the deploy drawer when a single tenant is selected and groups were picked by id.
+    # customGroup/excludeGroup still carry the display names for logging and as a fallback.
+    $GroupIds = @($Request.Body.GroupIds | Where-Object { $_ })
+    $ExcludeGroupIds = @($Request.Body.ExcludeGroupIds | Where-Object { $_ })
     $AssignmentFilterSelection = $Request.Body.AssignmentFilterName ?? $Request.Body.assignmentFilter
     $AssignmentFilterType = $Request.Body.AssignmentFilterType ?? $Request.Body.assignmentFilterType
     $AssignmentFilterName = switch ($AssignmentFilterSelection) {
@@ -29,11 +33,9 @@ function Invoke-AddPolicy {
     $Request.Body.customGroup ? ($AssignTo = $Request.Body.customGroup) : $null
     $RawJSON = $Request.Body.RAWJson
 
+    $Failed = 0
     $Results = foreach ($Tenant in $Tenants) {
-        if ($Request.Body.replacemap.$Tenant) {
-            ([pscustomobject]$Request.Body.replacemap.$Tenant).PSObject.Properties | ForEach-Object { $RawJSON = $RawJSON -replace $_.name, $_.value }
-        }
-
+        $TenantJSON = $RawJSON
         $reusableSettings = $Request.Body.ReusableSettings ?? $Request.Body.reusableSettings
         if (-not $reusableSettings -or $reusableSettings.Count -eq 0) {
             try {
@@ -44,7 +46,7 @@ function Invoke-AddPolicy {
                 # the user picked. The selected RowKey must win whenever the request carries one.
                 # String rather than Guid: built-in templates are stored with their filename as RowKey.
                 $SelectedTemplateId = ConvertTo-CIPPODataFilterValue -Value ($Request.Body.TemplateID ?? $Request.Body.TemplateId ?? $Request.Body.TemplateGuid ?? $Request.Body.TemplateGUID ?? $Request.Body.TemplateList.value) -Type String
-                $templateEntity = Get-CIPPAzDataTableEntity @templatesTable -Filter "PartitionKey eq 'IntuneTemplate' and RowKey eq '$SelectedTemplateId'" | Select-Object -First 1
+                $templateEntity = Get-CIPPAzDataTableEntity @templatesTable -Filter "PartitionKey eq 'IntuneTemplate' and RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $SelectedTemplateId)'" | Select-Object -First 1
                 if (-not $templateEntity -and $DisplayName) {
                     $templateEntity = Get-CIPPAzDataTableEntity @templatesTable -Filter "PartitionKey eq 'IntuneTemplate'" | Where-Object { ($_.JSON | ConvertFrom-Json -ErrorAction SilentlyContinue).Displayname -eq $DisplayName } | Select-Object -First 1
                 }
@@ -52,34 +54,48 @@ function Invoke-AddPolicy {
                     $templateObj = $templateEntity.JSON | ConvertFrom-Json -ErrorAction SilentlyContinue
                     $templateObj = Repair-CIPPIntuneTemplateNesting -Template $templateObj -Table $templatesTable
                     if ($templateObj.ReusableSettings) { $reusableSettings = $templateObj.ReusableSettings }
-                    if ($templateObj.RAWJson) { $RawJSON = $templateObj.RAWJson }
+                    if ($templateObj.RAWJson) { $TenantJSON = $templateObj.RAWJson }
                 }
             } catch {}
         }
 
-        if (-not $reusableSettings -and $RawJSON) {
+        if ($Request.Body.replacemap.$Tenant -and $TenantJSON) {
+            foreach ($Placeholder in ([pscustomobject]$Request.Body.replacemap.$Tenant).PSObject.Properties) {
+                $Encoded = ConvertTo-Json -InputObject ([string]$Placeholder.Value) -Compress
+                $TenantJSON = $TenantJSON.Replace($Placeholder.Name, $Encoded.Substring(1, $Encoded.Length - 2))
+            }
+        }
+
+        if (-not $reusableSettings -and $TenantJSON) {
             try {
                 # Discover referenced reusable settings from the policy JSON when none were supplied
-                $reusableResult = Get-CIPPReusableSettingsFromPolicy -PolicyJson $RawJSON -Tenant $Tenant -Headers $Headers -APIName $APIName
+                $reusableResult = Get-CIPPReusableSettingsFromPolicy -PolicyJson $TenantJSON -Tenant $Tenant -Headers $Headers -APIName $APIName
                 if ($reusableResult.ReusableSettings) { $reusableSettings = $reusableResult.ReusableSettings }
-                if ($reusableResult.RawJSON) { $RawJSON = $reusableResult.RawJSON }
+                if ($reusableResult.RawJSON) { $TenantJSON = $reusableResult.RawJSON }
             } catch {}
         }
 
         $reusableSettingsForSet = $reusableSettings
         if ($Request.Body.TemplateType -eq 'Catalog') {
-            $syncResult = Sync-CIPPReusablePolicySettings -TemplateInfo ([pscustomobject]@{ RawJSON = $RawJSON; ReusableSettings = $reusableSettings }) -Tenant $Tenant
-            if ($syncResult.RawJSON) { $RawJSON = $syncResult.RawJSON }
+            $syncResult = Sync-CIPPReusablePolicySettings -TemplateInfo ([pscustomobject]@{ RawJSON = $TenantJSON; ReusableSettings = $reusableSettings }) -Tenant $Tenant
+            if ($syncResult.RawJSON) { $TenantJSON = $syncResult.RawJSON }
             $reusableSettingsForSet = $null # helper already created/updated reusable settings and rewrote JSON
         }
 
         try {
-            Write-Host 'Calling Adding policy'
+            # Per tenant, because the replacemap above rewrites the payload.
+            $Validation = Test-CIPPIntuneTemplate -RawJSON $TenantJSON -TemplateType $Request.Body.TemplateType -DisplayName $DisplayName
+            if (-not $Validation.IsValid) {
+                throw "Not deployed to $Tenant : $($Validation.Errors -join ' ')"
+            }
+
+            Write-Information 'Calling Adding policy'
             $params = @{
-                TemplateType     = $Request.Body.TemplateType
+                # Resolved type: a template stored before Type was recorded arrives with none.
+                TemplateType     = $Validation.Type
                 Description      = $description
                 DisplayName      = $DisplayName
-                RawJSON          = $RawJSON
+                RawJSON          = $TenantJSON
                 ReusableSettings = $reusableSettingsForSet
                 AssignTo         = $AssignTo
                 ExcludeGroup     = $ExcludeGroup
@@ -87,6 +103,8 @@ function Invoke-AddPolicy {
                 Headers          = $Headers
                 APIName          = $APIName
             }
+            if ($GroupIds.Count -gt 0) { $params.GroupIds = $GroupIds }
+            if ($ExcludeGroupIds.Count -gt 0) { $params.ExcludeGroupIds = $ExcludeGroupIds }
 
             if (-not [string]::IsNullOrWhiteSpace($AssignmentFilterName)) {
                 $params.AssignmentFilterName = $AssignmentFilterName
@@ -95,13 +113,14 @@ function Invoke-AddPolicy {
 
             Set-CIPPIntunePolicy @params
         } catch {
+            $Failed++
             "$($_.Exception.Message)"
             continue
         }
     }
 
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = Get-CippBulkStatusCode -Total @($Tenants).Count -Failed $Failed
             Body       = @{'Results' = @($Results) }
         })
 }

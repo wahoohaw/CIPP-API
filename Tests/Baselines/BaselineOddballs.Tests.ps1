@@ -5,7 +5,7 @@
 
 BeforeAll {
     $script:RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
-    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines'
+    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public'
 
     function New-CIPPDbRequest { param($TenantFilter, $Type, $Fields) }
     function Write-LogMessage { param($API, $tenant, $message, $Sev, $LogData) }
@@ -24,12 +24,13 @@ BeforeAll {
 
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Get-CIPPIntuneCompareExclusions.ps1')
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Compare-CIPPIntuneObject.ps1')
-    . (Join-Path $Baselines 'Get-CIPPBaselineCacheRows.ps1')
-    . (Join-Path $Baselines 'Test-CIPPBaselineCacheCollected.ps1')
+    . (Join-Path $Baselines 'Helpers/Get-CIPPBaselineCommand.ps1')
+    . (Join-Path $Baselines 'Helpers/Get-CIPPBaselineCacheRows.ps1')
+    . (Join-Path $Baselines 'Helpers/Test-CIPPBaselineCacheCollected.ps1')
     foreach ($Name in @('PhishProtection', 'ColleagueImpersonationAlert', 'DisableOutlookAddins',
-            'RestrictThirdPartyStorageServices', 'IntuneAppTemplateDeploy')) {
-        . (Join-Path $Baselines "Get-CIPPBaseline${Name}State.ps1")
-        . (Join-Path $Baselines "Invoke-CIPPBaseline${Name}.ps1")
+            'RestrictThirdPartyStorageServices', 'IntuneAppTemplateDeploy', 'MFAPushApps')) {
+        . (Join-Path $Baselines "PrepareHooks/Get-CIPPBaseline${Name}State.ps1")
+        . (Join-Path $Baselines "Executors/Invoke-CIPPBaseline${Name}.ps1")
     }
 
     $script:Tenant = 'contoso.onmicrosoft.com'
@@ -224,13 +225,48 @@ Describe 'Get-CIPPBaselineRestrictThirdPartyStorageServicesState' {
     }
 }
 
+Describe 'Get-CIPPBaselineMFAPushAppsState' {
+    BeforeAll {
+        $script:ClientId = '981f26a1-7f43-403b-a875-f8b09b8cd720'
+        $script:ConnectorId = '1f5530b3-261a-47a9-b357-ded261e17918'
+    }
+
+    It 'missing service principals grade enabled - the platform default' {
+        Mock New-CIPPDbRequest { @(@{ appId = 'other'; accountEnabled = $false } | ConvertTo-Cached) }
+        $Prepared = Get-CIPPBaselineMFAPushAppsState -Item ([PSCustomObject]@{ Variables = [PSCustomObject]@{ Enabled = $true } }) -TenantFilter $script:Tenant
+        Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current | Should -BeNullOrEmpty
+    }
+
+    It 'grades each app on its own accountEnabled against the configured state' {
+        Mock New-CIPPDbRequest { @(@{ appId = $script:ClientId; accountEnabled = $false }, @{ appId = $script:ConnectorId; accountEnabled = $true } | ConvertTo-Cached) }
+        $Prepared = Get-CIPPBaselineMFAPushAppsState -Item ([PSCustomObject]@{ Variables = [PSCustomObject]@{ Enabled = $true } }) -TenantFilter $script:Tenant
+        $Prepared.Current.mfaClientEnabled | Should -BeFalse
+        $Prepared.Current.mfaConnectorEnabled | Should -BeTrue
+        $Prepared.Expected.mfaClientEnabled | Should -BeTrue
+        $Disable = Get-CIPPBaselineMFAPushAppsState -Item ([PSCustomObject]@{ Variables = [PSCustomObject]@{ Enabled = $false } }) -TenantFilter $script:Tenant
+        $Disable.Expected.mfaConnectorEnabled | Should -BeFalse
+    }
+
+    It 'writes the configured state to both apps through the appId upsert' -TestCases @(@{ Enabled = 'True'; Wire = $true }, @{ Enabled = $false; Wire = $false }) {
+        param($Enabled, $Wire)
+        Mock New-GraphPostRequest { }
+        Invoke-CIPPBaselineMFAPushApps -Remediate ([PSCustomObject]@{ enabled = $Enabled }) -TenantFilter $script:Tenant -Current $null
+        foreach ($AppId in @($script:ClientId, $script:ConnectorId)) {
+            Should -Invoke New-GraphPostRequest -Times 1 -Exactly -ParameterFilter {
+                $type -eq 'PATCH' -and $uri -like "*servicePrincipals(appId='$AppId')" -and
+                $AddedHeaders.Prefer -eq 'create-if-missing' -and ($body | ConvertFrom-Json).accountEnabled -eq $Wire
+            }
+        }
+    }
+}
+
 Describe 'Get-CIPPBaselineDlpCompliancePolicyTemplateState' {
     BeforeAll {
         function Compare-CIPPDlpCompliancePolicy { param($TenantFilter, $Template) }
         function Set-CIPPDlpCompliancePolicy { param($TenantFilter, $Template, $APIName) }
         function ConvertTo-CIPPODataFilterValue { param($Value, $Type) "$Value" }
-        . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines/Get-CIPPBaselineDlpCompliancePolicyTemplateState.ps1')
-        . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines/Invoke-CIPPBaselineDlpCompliancePolicyTemplate.ps1')
+        . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/PrepareHooks/Get-CIPPBaselineDlpCompliancePolicyTemplateState.ps1')
+        . (Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public/Executors/Invoke-CIPPBaselineDlpCompliancePolicyTemplate.ps1')
         $script:DlpItem = [PSCustomObject]@{ Variables = [PSCustomObject]@{ dlpCompliancePolicyTemplate = [PSCustomObject]@{ value = 'dlp-guid-1' } } }
     }
     BeforeEach {
@@ -311,6 +347,40 @@ Describe 'Get-CIPPBaselineIntuneAppTemplateDeployState' {
         $Prepared = Get-CIPPBaselineIntuneAppTemplateDeployState -Item $Item -TenantFilter $script:Tenant
         @($Prepared.Current.missingApps) | Should -Be @('7-Zip')
         Should -Invoke Write-LogMessage -Times 1 -Exactly -ParameterFilter { $message -like '*no name*' }
+    }
+
+    It 'an uploaded package on an older version is outdated drift, carried to the executor' {
+        Mock Get-CIPPAzDataTableEntity { [PSCustomObject]@{ JSON = (@{ Displayname = 'Agents'; Apps = @(
+                        @{ appType = 'win32PackageApp'; appName = 'Contoso Agent'; config = @{ applicationName = 'Contoso Agent'; packageId = 'new-package' } }
+                    ) } | ConvertTo-Json -Depth 10) } }
+        Mock New-CIPPDbRequest { @((@{ displayName = 'Contoso Agent'; '@odata.type' = '#microsoft.graph.win32LobApp'; notes = 'Package: old-package' } | ConvertTo-Cached)) }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ templateIds = @('t-agents') } }
+        $Prepared = Get-CIPPBaselineIntuneAppTemplateDeployState -Item $Item -TenantFilter $script:Tenant
+        @($Prepared.Current.outdatedApps) | Should -Be @('Contoso Agent')
+        @($Prepared.Current.missingApps).Count | Should -Be 0
+        @($Prepared.Current.missingAppObjects)[0].AppType | Should -Be 'win32PackageApp'
+        (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -BeGreaterThan 0
+    }
+
+    It 'an uploaded package already on the template version has no drift' {
+        Mock Get-CIPPAzDataTableEntity { [PSCustomObject]@{ JSON = (@{ Displayname = 'Agents'; Apps = @(
+                        @{ appType = 'win32PackageApp'; appName = 'Contoso Agent'; config = @{ applicationName = 'Contoso Agent'; packageId = 'new-package' } }
+                    ) } | ConvertTo-Json -Depth 10) } }
+        Mock New-CIPPDbRequest { @((@{ displayName = 'Contoso Agent'; '@odata.type' = '#microsoft.graph.win32LobApp'; notes = 'Package: new-package' } | ConvertTo-Cached)) }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ templateIds = @('t-agents') } }
+        $Prepared = Get-CIPPBaselineIntuneAppTemplateDeployState -Item $Item -TenantFilter $script:Tenant
+        (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -Be 0
+    }
+
+    It 'the executor queues uploaded packages as Win32PackageApp' {
+        Mock New-CIPPIntuneAppDeployment { }
+        $Current = [PSCustomObject]@{ missingAppObjects = @(
+                [PSCustomObject]@{ TemplateId = 't-agents'; TemplateName = 'Agents'; AppName = 'Contoso Agent'; AppType = 'win32PackageApp'; Config = [PSCustomObject]@{ AssignTo = 'AllDevices'; packageId = 'new-package' } }
+                [PSCustomObject]@{ TemplateId = 't-agents'; TemplateName = 'Agents'; AppName = 'Dialog'; AppType = 'macOSPackageApp'; Config = [PSCustomObject]@{ AssignTo = 'AllDevices'; packageId = 'mac-package' } }
+            ) }
+        Invoke-CIPPBaselineIntuneAppTemplateDeploy -Remediate ([PSCustomObject]@{}) -TenantFilter $script:Tenant -Current $Current
+        Should -Invoke New-CIPPIntuneAppDeployment -Times 1 -Exactly -ParameterFilter { $AppConfig.type -eq 'Win32PackageApp' -and $AppConfig.packageId -eq 'new-package' }
+        Should -Invoke New-CIPPIntuneAppDeployment -Times 1 -Exactly -ParameterFilter { $AppConfig.type -eq 'MacOSPackageApp' -and $AppConfig.packageId -eq 'mac-package' }
     }
 
     It 'the executor maps template types to queue types and continues past per-app failures' {

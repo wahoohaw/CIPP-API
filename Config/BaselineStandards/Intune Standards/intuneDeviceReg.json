@@ -15,12 +15,11 @@
   "powershellEquivalent": "Update-MgBetaPolicyDeviceRegistrationPolicy",
   "appliesToTest": [
     "CIS_5_1_4_2",
-    "ZTNA21801",
-    "ZTNA21802",
     "ZTNA21837"
   ],
   "recommendedBy": [],
   "requiredCapabilities": [
+    "INTUNE_EDU",
     "INTUNE_A",
     "MDM_Services",
     "EMS",
@@ -44,6 +43,7 @@
     "cacheType": "DeviceRegistrationPolicy"
   },
   "prepare": "Get-CIPPBaselineDeviceRegistrationPolicyState",
+  "writeTarget": "deviceRegistrationPolicy",
   "remediate": {
     "executor": "DeviceRegistrationPolicy",
     "set": {

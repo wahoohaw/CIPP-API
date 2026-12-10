@@ -16,6 +16,7 @@
   "requiredCapabilities": [
     "SHAREPOINTWAC",
     "SHAREPOINTSTANDARD",
+    "SHAREPOINTDESKLESS",
     "SHAREPOINTENTERPRISE",
     "SHAREPOINTENTERPRISE_EDU",
     "SHAREPOINTENTERPRISE_GOV",
@@ -56,8 +57,9 @@
   "read": {
     "cacheType": "SPOTenant"
   },
+  "writeTarget": "spoTenant",
   "remediate": {
-    "executor": "SPOTenant",
+    "executor": "SPFileRequests",
     "properties": {
       "CoreRequestFilesLinkEnabled": "%state%",
       "OneDriveRequestFilesLinkEnabled": "%state%",

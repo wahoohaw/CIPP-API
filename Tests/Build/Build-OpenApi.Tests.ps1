@@ -62,6 +62,8 @@ function Invoke-ExecNested {
     $Count = $Request.Body.retries -as [int]
     if (-not $Request.Body.URL) { throw 'URL is required' }
     switch ($Request.Body.action) { 'grant' { } 'revoke' { } }
+    switch ($Request.Body.mode) { 'a' { } { $_ -in @('b', 'c') } { } }
+    switch ($Request.Body.scope) { 'a' { } { $_ -in @('b', $TenantFilter) } { } }
     return ([HttpResponseContext]@{
             StatusCode = [HttpStatusCode]::OK
             Body       = @{ 'Results' = "$TenantFilter $Target $Flag $Count" }
@@ -153,6 +155,32 @@ function Invoke-EditFixtureUser {
 }
 '@
 
+    # Queues the helper instead of calling it: a scheduled task and a step list entry
+    # both splat Parameters onto the command they name.
+    Set-Content -Path (Join-Path $AreaDir 'Invoke-ExecFixtureSchedule.ps1') -Value @'
+function Invoke-ExecFixtureSchedule {
+    <#
+    .FUNCTIONALITY
+        Entrypoint
+    .ROLE
+        Identity.User.ReadWrite
+    #>
+    param($Request, $TriggerMetadata)
+    $Options = $Request.Body | Select-Object * -ExcludeProperty tenantFilter
+    $Task = [pscustomobject]@{
+        Command    = @{ value = 'Set-FixtureUser' }
+        Parameters = [pscustomobject]@{ UserObj = $Options }
+    }
+    $Step = @{ Cmdlet = 'Set-FixtureUser'; Parameters = @{ UserObj = $Request.Body.delegate } }
+    if ($Request.Body.single) { $Mappings = $Request.Body | Select-Object * } else { $Mappings = $Request.Body.mappings }
+    foreach ($Mapping in $Mappings) { $null = $Mapping.roleId }
+    return ([HttpResponseContext]@{
+            StatusCode = [HttpStatusCode]::OK
+            Body       = @{ 'Results' = "$Task $Step" }
+        })
+}
+'@
+
     # Query-only, and a List verb so the response is an array.
     Set-Content -Path (Join-Path $FixtureRoot 'Invoke-ListThings.ps1') -Value @'
 function Invoke-ListThings {
@@ -168,6 +196,24 @@ function Invoke-ListThings {
     return ([HttpResponseContext]@{
             StatusCode = [HttpStatusCode]::OK
             Body       = @($Tenant, $Filter)
+        })
+}
+'@
+
+    # Status comes from the bulk helper, never spelled out as [HttpStatusCode]::MultiStatus.
+    Set-Content -Path (Join-Path $FixtureRoot 'Invoke-ExecFixtureBulk.ps1') -Value @'
+function Invoke-ExecFixtureBulk {
+    <#
+    .FUNCTIONALITY
+        Entrypoint
+    .ROLE
+        Identity.User.ReadWrite
+    #>
+    param($Request, $TriggerMetadata)
+    $Users = $Request.Body.users
+    return ([HttpResponseContext]@{
+            StatusCode = Get-CippBulkStatusCode -Total $Users.Count -Failed 0
+            Body       = @{ 'Results' = 'done' }
         })
 }
 '@
@@ -263,8 +309,35 @@ Describe 'endpoint discovery' {
         }
     }
 
-    It 'emits exactly one operation per path so MCP tool names stay unique' {
+    It 'emits one operation per path unless a read endpoint also takes body-only fields' {
         foreach ($Path in $script:Spec.paths.Values) { $Path.Keys.Count | Should -Be 1 }
+    }
+
+    It 'documents both GET and POST for a read endpoint with body-only fields' {
+        $Dir = Join-Path $TestDrive 'dual-method'
+        $null = New-Item -ItemType Directory -Path $Dir -Force
+        Set-Content -Path (Join-Path $Dir 'Invoke-ListDual.ps1') -Value @'
+function Invoke-ListDual {
+    <#
+    .FUNCTIONALITY
+        Entrypoint
+    .ROLE
+        Identity.User.Read
+    #>
+    param($Request, $TriggerMetadata)
+    $Tenant = $Request.Query.tenantFilter
+    if ($Request.Body.ClearCache -eq $true) { $Tenant = $null }
+    return ([HttpResponseContext]@{ StatusCode = [HttpStatusCode]::OK; Body = @($Tenant) })
+}
+'@
+        $Spec = Invoke-Generator -Name 'dual-method' -With @{ EntrypointPath = $Dir }
+        $PathItem = $Spec.paths['/api/ListDual']
+        @($PathItem.Keys) | Should -Be @('get', 'post')
+        $PathItem.get.operationId | Should -Be 'ListDual'
+        $PathItem.post.operationId | Should -Be 'ListDualPost'
+        $PathItem.get.Contains('requestBody') | Should -BeFalse
+        $PathItem.post.requestBody.content.'application/json'.schema.properties.Keys | Should -Contain 'ClearCache'
+        @($PathItem.get.parameters | ForEach-Object { $_.'$ref' }) | Should -Contain '#/components/parameters/tenantFilter'
     }
 }
 
@@ -301,6 +374,11 @@ Describe 'type inference from usage' {
 
     It 'turns a switch statement into an enum' {
         (Get-BodyProperty -Endpoint 'ExecNested' -Property 'action').enum | Should -Be @('grant', 'revoke')
+    }
+
+    It 'reads a $_ -in clause as the values it lists, and nothing else as an enum' {
+        (Get-BodyProperty -Endpoint 'ExecNested' -Property 'mode').enum | Should -Be @('a', 'b', 'c')
+        (Get-BodyProperty -Endpoint 'ExecNested' -Property 'scope').enum | Should -BeNullOrEmpty
     }
 
     It 'defaults to string when nothing in the source says otherwise' {
@@ -377,6 +455,20 @@ Describe 'downstream helpers' {
         $script:Spec.paths['/api/EditFixtureUser'].post.'x-cipp-reads-via' | Should -Contain 'Set-FixtureUser'
     }
 
+    It 'follows a scheduled task into the command it names, through a Select-Object binding' {
+        (Get-BodyProperty -Endpoint 'ExecFixtureSchedule' -Property 'jobTitle') | Should -Not -BeNullOrEmpty
+        $script:Spec.paths['/api/ExecFixtureSchedule'].post.'x-cipp-reads-via' | Should -Contain 'Set-FixtureUser'
+    }
+
+    It 'follows a step list entry keyed Cmdlet' {
+        (Get-BodyProperty -Endpoint 'ExecFixtureSchedule' -Property 'delegate').properties.Keys | Should -Contain 'jobTitle'
+    }
+
+    It 'keeps the direct binding of a local that is also assigned through a pipeline' {
+        (Get-BodyProperty -Endpoint 'ExecFixtureSchedule' -Property 'mappings').items.properties.Keys | Should -Contain 'roleId'
+        $script:Spec.paths['/api/ExecFixtureSchedule'].post.requestBody.content.'application/json'.schema.type | Should -Be 'object'
+    }
+
     It 'documents only the entrypoint when no modules are indexed' {
         $Path = Join-Path $TestDrive 'no-modules.json'
         & $script:GeneratorPath -PublicPath $script:PublicCopy -EntrypointPath $script:FixtureRoot -ModulesPath (Join-Path $TestDrive 'absent') `
@@ -445,6 +537,13 @@ Describe 'responses' {
     It 'does not invent status codes the endpoint cannot return' {
         # ExecAliased has no BadRequest path
         $script:Spec.paths['/api/ExecAliased'].post.responses.Keys | Should -Not -Contain '400'
+    }
+
+    It 'documents 207 and 500 for an endpoint whose status comes from Get-CippBulkStatusCode' {
+        $Responses = $script:Spec.paths['/api/ExecFixtureBulk'].post.responses
+        $Responses.Keys | Should -Contain '207'
+        $Responses.Keys | Should -Contain '500'
+        $Responses.'207'.description | Should -Not -Be 'MultiStatus'
     }
 }
 

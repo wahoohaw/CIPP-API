@@ -215,10 +215,13 @@ function Invoke-CIPPStandardColleagueImpersonationAlert {
                 ApplyHtmlDisclaimerLocation       = 'Prepend'
                 ApplyHtmlDisclaimerFallbackAction = 'Wrap'
                 ApplyHtmlDisclaimerText           = $ruleHtml
-                ExceptIfSenderDomainIs            = @($exemptDomains)
                 HeaderMatchesMessageHeader        = 'From'
                 HeaderMatchesPatterns             = $names
                 Comments                          = "CIPP managed rule ($range) - Letters $range"
+            }
+            # Exchange rejects an empty list, which every onmicrosoft-only tenant produces
+            if ($exemptDomains.Count -gt 0) {
+                $cmdParams['ExceptIfSenderDomainIs'] = @($exemptDomains)
             }
             if ($exemptSenders.Count -gt 0) {
                 $cmdParams['ExceptIfFromAddressContainsWords'] = @($exemptSenders)
@@ -291,6 +294,5 @@ function Invoke-CIPPStandardColleagueImpersonationAlert {
             '(U-Z) Colleague Impersonation Alert' = $true
         }
         Set-CIPPStandardsCompareField -FieldName 'standards.ColleagueImpersonationAlert' -CurrentValue $CurrentValue -ExpectedValue $ExpectedValue -TenantFilter $Tenant
-        Add-CIPPBPAField -FieldName 'ColleagueImpersonationAlert' -FieldValue $StateIsCorrect -StoreAs bool -Tenant $Tenant
     }
 }

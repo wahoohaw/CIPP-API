@@ -5,7 +5,10 @@
   "tag": [
     "CIS M365 7.0.0 (7.2.7)",
     "CIS M365 7.0.0 (7.2.11)",
-    "CISA (MS.SPO.1.4v1)"
+    "CISA (MS.SPO.1.4v1)",
+    "CMMC (AC.L2-3.1.3)",
+    "FedRAMP A-D (KSI-SVC-SIN)",
+    "NIST SP 800-171 (3.1.3)"
   ],
   "impact": "Low Impact",
   "helpText": "Configure the SharePoint default sharing link type and permission. This setting controls both the type of sharing link created by default and the permission level assigned to those links.",
@@ -16,9 +19,7 @@
   "powershellEquivalent": "Set-SPOTenant -DefaultSharingLinkType [Direct|Internal] -DefaultLinkPermission View",
   "appliesToTest": [
     "CIS_7_2_11",
-    "CIS_7_2_7",
-    "ZTNA21803",
-    "ZTNA21804"
+    "CIS_7_2_7"
   ],
   "recommendedBy": [
     "CIS",
@@ -27,6 +28,7 @@
   "requiredCapabilities": [
     "SHAREPOINTWAC",
     "SHAREPOINTSTANDARD",
+    "SHAREPOINTDESKLESS",
     "SHAREPOINTENTERPRISE",
     "SHAREPOINTENTERPRISE_EDU",
     "ONEDRIVE_BASIC",
@@ -55,8 +57,25 @@
     "DefaultSharingLinkType": "%sharingLinkType%",
     "DefaultLinkPermission": 1
   },
+  "valueLabels": {
+    "DefaultSharingLinkType": {
+      "0": "None - SharePoint's own default",
+      "1": "Direct - Only the people the user specifies",
+      "2": "Internal - Only people in your organization",
+      "3": "Anyone - Anyone with the link"
+    },
+    "DefaultLinkPermission": {
+      "0": "None - SharePoint's own default",
+      "1": "View",
+      "2": "Edit"
+    }
+  },
   "read": {
     "cacheType": "SPOTenant"
+  },
+  "writeTarget": "spoTenant",
+  "writeTargetProperties": {
+    "DefaultSharingLinkType": "%SharingLinkType%"
   },
   "remediate": {
     "executor": "SPOTenant",

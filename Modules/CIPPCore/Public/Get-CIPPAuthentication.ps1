@@ -21,11 +21,20 @@ function Get-CIPPAuthentication {
                     Set-Item -Path env:$Var -Value $Secret.$Var -Force -ErrorAction Stop
                 }
             }
-            Write-Host "Got secrets from dev storage. ApplicationID: $env:ApplicationID"
+            Write-Information "Got secrets from dev storage. ApplicationID: $env:ApplicationID"
         } else {
             $keyvaultname = Get-CippKeyVaultName
-            $Variables | ForEach-Object {
-                Set-Item -Path env:$_ -Value (Get-CippKeyVaultSecret -VaultName $keyvaultname -Name $_ -AsPlainText -ErrorAction Stop) -Force
+            foreach ($Var in $Variables) {
+                try {
+                    $Value = Get-CippKeyVaultSecret -VaultName $keyvaultname -Name $Var -AsPlainText -ErrorAction Stop
+                } catch {
+                    # Certificate auth needs no client secret, so a certificate-only install can lack one
+                    if ($Var -ne 'ApplicationSecret' -or $_.Exception.Message -notmatch '404|SecretNotFound' -or
+                        (Get-CIPPFeatureFlag -Id 'CertificateAuthentication').Enabled -ne $true) { throw }
+                    Remove-Item -Path env:ApplicationSecret -ErrorAction SilentlyContinue
+                    continue
+                }
+                Set-Item -Path env:$Var -Value $Value -Force
             }
         }
         # TenantID must be the tenant GUID: a domain name (contoso.onmicrosoft.com)
@@ -94,6 +103,29 @@ function Get-CIPPAuthentication {
             }
 
             if (-not $env:SAMCertificate -and $env:SAMCertProvisionAttempted -ne 'true') {
+                # Another worker may have just written the cert — re-read before minting.
+                if ($IsDevMode) {
+                    $Table = Get-CIPPTable -tablename 'DevSecrets'
+                    $Secret = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'Secret' and RowKey eq 'Secret'"
+                    if ($Secret.SAMCertificate) {
+                        $env:SAMCertificate = $Secret.SAMCertificate
+                    }
+                } else {
+                    try {
+                        $SAMCertificateRetry = Get-CippKeyVaultSecret -VaultName $keyvaultname -Name 'SAMCertificate' -AsPlainText -ErrorAction Stop
+                        if ($SAMCertificateRetry) {
+                            $env:SAMCertificate = $SAMCertificateRetry
+                        }
+                    } catch {
+                        Write-Information "SAM certificate still not found on re-read: $($_.Exception.Message)"
+                    }
+                }
+            }
+
+            $HasRealAppId = $env:ApplicationID -and $env:ApplicationID -notmatch $PlaceholderPattern
+            if (-not $env:SAMCertificate -and -not $HasRealAppId) {
+                Write-Information 'SAM certificate provisioning waits for real application credentials'
+            } elseif (-not $env:SAMCertificate -and $env:SAMCertProvisionAttempted -ne 'true') {
                 # First run on this instance: provision the certificate now, at most once per
                 # process. The guard also breaks a recursion loop: Update-CIPPSAMCertificate
                 # calls Get-GraphToken, which re-enters this function when the AppCache
@@ -108,11 +140,21 @@ function Get-CIPPAuthentication {
             Write-LogMessage -message 'Could not preload or provision the SAM certificate. It will be retried by the weekly token update.' -Sev 'Warning' -API 'CIPP Authentication' -LogData (Get-CippException -Exception $_)
         }
 
-        Write-LogMessage -message 'Reloaded authentication data from KeyVault' -Sev 'debug' -API 'CIPP Authentication'
+        # Mirror the CertificateAuthentication flag to an env var so the hot token path (Get-GraphToken)
+        # reads it without a table hit. The flag is the single source of truth; set when enabled,
+        # cleared when not - consumers do a plain truthiness check (same pattern as SetFromProfile).
+        try {
+            $CertFlag = Get-CIPPFeatureFlag -Id 'CertificateAuthentication'
+            $env:CertificateAuthMode = if ($CertFlag.Enabled -eq $true) { $true } else { $null }
+        } catch {
+            Write-Information "Could not resolve certificate auth mode: $($_.Exception.Message)"
+        }
+
+        Write-LogMessage -message 'Reloaded authentication data from KeyVault' -Sev 'Debug' -API 'CIPP Authentication'
 
         return $true
     } catch {
-        Write-LogMessage -message 'Could not retrieve keys from Keyvault' -Sev 'CRITICAL' -API 'CIPP Authentication' -LogData (Get-CippException -Exception $_)
+        Write-LogMessage -message 'Could not retrieve keys from Keyvault' -Sev 'Critical' -API 'CIPP Authentication' -LogData (Get-CippException -Exception $_)
         return $false
     }
 }

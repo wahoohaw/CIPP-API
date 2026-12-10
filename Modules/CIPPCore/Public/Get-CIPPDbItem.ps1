@@ -30,51 +30,102 @@ function Get-CIPPDbItem {
         [string]$Type,
 
         [Parameter(Mandatory = $false)]
-        [switch]$CountsOnly
+        [switch]$CountsOnly,
+
+        # With -CountsOnly: also return each collection's recorded Shape (fields and types).
+        [Parameter(Mandatory = $false)]
+        [switch]$IncludeShape,
+
+        # Return the data rows grouped by tenant (ordered: domain -> rows), managed tenants only.
+        [Parameter(Mandatory = $false)]
+        [switch]$ByTenant,
+
+        # A default domain already resolved through Get-Tenants: reads that partition without another tenant lookup.
+        [string]$Partition,
+
+        [string]$TableName = 'CippReportingDB'
     )
 
     try {
         # Enforce tenant lock when running inside custom script execution
         if ($script:CIPPLockedTenant) {
             $TenantFilter = $script:CIPPLockedTenant
+            $Partition = $null
         }
 
-        $Table = Get-CippTable -tablename 'CippReportingDB'
+        $Table = Get-CippTable -tablename $TableName
 
-        if ($TenantFilter -ne 'allTenants') {
+        # $null = whole table; a scoped caller asking for allTenants reads only the tenants it may see
+        $Partitions = $null
+        if ($Partition) {
+            $TenantFilter = $Partition
+            $Partitions = @($Partition)
+        } elseif ($TenantFilter -ne 'allTenants') {
             $Tenant = Get-Tenants -TenantFilter $TenantFilter
             if (-not $Tenant) {
                 throw "Tenant '$TenantFilter' not found"
             }
             $TenantFilter = $Tenant.defaultDomainName
+            $Partitions = @($TenantFilter)
+        } elseif (($script:CippAllowedTenantsStorage -and $null -ne $script:CippAllowedTenantsStorage.Value) -or ($CountsOnly -and $Type)) {
+            # One count row per tenant is a key lookup each; a RowKey-only filter scans the whole table
+            $Partitions = @((Get-Tenants -IncludeErrors).defaultDomainName | Where-Object { $_ })
+        } elseif ($ByTenant) {
+            # A RowKey-only filter scans the whole table; one range read per managed tenant uses the partition index
+            $Partitions = [string[]]@((Get-Tenants -IncludeErrors).defaultDomainName | Where-Object { $_ })
+            [Array]::Sort($Partitions, [StringComparer]::Ordinal)
         }
 
+        $Query = @{}
+        # Type and partition reach the filter as literals; unescaped quotes would let a caller leave its partition
+        $SafeType = ConvertTo-CIPPODataFilterValue -Value $Type -Type String
         if ($CountsOnly) {
-            $Conditions = [System.Collections.Generic.List[string]]::new()
-            if ($TenantFilter -ne 'allTenants') {
-                $Conditions.Add("PartitionKey eq '{0}'" -f $TenantFilter)
-            }
-            if ($Type) {
-                # Exact match for count row when type is specified
-                $Conditions.Add("RowKey eq '{0}-Count'" -f $Type)
-            } else {
-                # Filter by DataCount property to get only count rows (server-side filtering)
-                $Conditions.Add('DataCount ge 0')
-            }
-            $Filter = [string]::Join(' and ', $Conditions)
-            # -Property does the projection server-side; the trailing Select-Object was
-            # redundant (and rebuilt every row as a NoteProperty bag, slowing later filters).
-            $Results = Get-CIPPAzDataTableEntity @Table -Filter $Filter -Property 'PartitionKey', 'RowKey', 'DataCount', 'Timestamp'
+            # Exact match for the count row when a type is given, otherwise every count row
+            # CippCounts holds a copy of every count row, so a whole-table scan must skip it
+            $RowFilter = if ($Type) { "RowKey eq '{0}-Count'" -f $SafeType } else { "PartitionKey ne 'CippCounts' and DataCount ge 0" }
+            $Query.Property = @('PartitionKey', 'RowKey', 'DataCount', 'Timestamp'; if ($IncludeShape) { 'Shape' })
         } else {
             if (-not $Type) {
                 throw 'Type parameter is required when CountsOnly is not specified'
             }
-            if ($TenantFilter -ne 'allTenants') {
-                $Filter = "PartitionKey eq '{0}' and RowKey ge '{1}-' and RowKey lt '{1}.'" -f $TenantFilter, $Type
-            } else {
-                $Filter = "RowKey ge '{0}-' and RowKey lt '{0}.'" -f $Type
+            $RowFilter = "RowKey ge '{0}-' and RowKey lt '{0}.'" -f $SafeType
+        }
+
+        $Results = if ($CountsOnly -and $TenantFilter -eq 'allTenants') {
+            # One read of the CippCounts copies, returned in the count rows' own shape
+            $CountsFilter = if ($Type) { "PartitionKey eq 'CippCounts' and RowKey ge '{0}|' and RowKey lt '{0}}}'" -f $SafeType } else { "PartitionKey eq 'CippCounts'" }
+            $Scope = if ($null -ne $Partitions) { [System.Collections.Generic.HashSet[string]]::new([string[]]$Partitions, [System.StringComparer]::OrdinalIgnoreCase) }
+            $Copied = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($Copy in Get-CIPPAzDataTableEntity @Table -Filter $CountsFilter -Property @('PartitionKey', 'RowKey', 'Tenant', 'Type', 'DataCount', 'Timestamp'; if ($IncludeShape) { 'Shape' })) {
+                if ($null -ne $Scope -and -not $Scope.Contains([string]$Copy.Tenant)) { continue }
+                [void]$Copied.Add([string]$Copy.Tenant)
+                $Row = [PSCustomObject]@{ PartitionKey = $Copy.Tenant; RowKey = "$($Copy.Type)-Count"; DataCount = $Copy.DataCount; Timestamp = $Copy.Timestamp }
+                if ($IncludeShape) { $Row.PSObject.Properties.Add([psnoteproperty]::new('Shape', $Copy.Shape)) }
+                $Row
             }
-            $Results = Get-CIPPAzDataTableEntity @Table -Filter $Filter
+            # Fallback for tenants whose counts predate CippCounts; remove once every install has run a nightly collection
+            $Expected = if ($null -ne $Partitions) { $Partitions } else { (Get-Tenants -IncludeErrors).defaultDomainName }
+            foreach ($Missing in $Expected) {
+                if ($Missing -and -not $Copied.Contains($Missing)) {
+                    Get-CIPPAzDataTableEntity @Table @Query -Filter ("PartitionKey eq '{0}' and {1}" -f (ConvertTo-CIPPODataFilterValue -Value $Missing -Type String), $RowFilter)
+                }
+            }
+        } elseif ($null -eq $Partitions) {
+            Get-CIPPAzDataTableEntity @Table @Query -Filter $RowFilter
+        } else {
+            foreach ($Partition in $Partitions) {
+                Get-CIPPAzDataTableEntity @Table @Query -Filter ("PartitionKey eq '{0}' and {1}" -f (ConvertTo-CIPPODataFilterValue -Value $Partition -Type String), $RowFilter)
+            }
+        }
+
+        if ($ByTenant) {
+            $Grouped = [ordered]@{}
+            foreach ($Row in $Results) {
+                if ($Row.RowKey -eq "$Type-Count") { continue }
+                if (-not $Grouped.Contains($Row.PartitionKey)) { $Grouped[$Row.PartitionKey] = [System.Collections.Generic.List[object]]::new() }
+                $Grouped[$Row.PartitionKey].Add($Row)
+            }
+            return $Grouped
         }
 
         return $Results
